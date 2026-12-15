@@ -1,9 +1,11 @@
 import * as vscode from 'vscode';
 import type {
+  AccountHealthInfo,
   AccountQuotaSnapshot,
   DashboardStatePayload,
   ManagedAccountPublic,
 } from '../shared/types';
+import { probeAccountHealth } from './accountHealthService';
 import {
   getActiveAuthState,
   getActiveOAuthTokenInfo,
@@ -46,6 +48,9 @@ export class AccountManager implements vscode.Disposable {
   private isRefreshingAll = false;
   private readonly refreshingEmails = new Set<string>();
   private readonly inFlightRefreshes = new Map<string, Promise<AccountQuotaSnapshot | null>>();
+  private isCheckingAllHealth = false;
+  private readonly checkingHealthEmails = new Set<string>();
+  private readonly inFlightHealthChecks = new Map<string, Promise<AccountHealthInfo | null>>();
   private switchingEmail: string | null = null;
   private lastError: string | null = null;
   private lastNotice: { text: string; showReloadAction?: boolean } | null = null;
@@ -109,6 +114,8 @@ export class AccountManager implements vscode.Disposable {
       ideSupported: isUnifiedStateSyncAvailable(),
       isRefreshingAll: this.isRefreshingAll,
       refreshingEmails: Array.from(this.refreshingEmails),
+      isCheckingAllHealth: this.isCheckingAllHealth,
+      checkingHealthEmails: Array.from(this.checkingHealthEmails),
       switchingEmail: this.switchingEmail,
       lastError: this.lastError,
       lastNotice: this.lastNotice,
@@ -241,6 +248,9 @@ export class AccountManager implements vscode.Disposable {
       this.lastNotice = { text: `Captured account ${saved.email}.` };
       this.emitState();
       await this.refreshAccountQuota(saved.email, { force: true });
+      if (this.shouldCheckHealthOnAdd()) {
+        void this.checkAccountHealth(saved.email);
+      }
       return this.store.getAccount(saved.email) ?? saved;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -267,6 +277,9 @@ export class AccountManager implements vscode.Disposable {
       this.lastNotice = { text: `Added ${saved.email}.` };
       this.emitState();
       await this.refreshAccountQuota(saved.email, { force: true });
+      if (this.shouldCheckHealthOnAdd()) {
+        void this.checkAccountHealth(saved.email);
+      }
       return this.store.getAccount(saved.email) ?? saved;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -442,6 +455,30 @@ export class AccountManager implements vscode.Disposable {
       }
 
       const targetAccount = this.store.getAccount(key);
+      if (targetAccount?.health && !targetAccount.health.healthy) {
+        const statusLabel =
+          targetAccount.health.status === 'tos_violation'
+            ? 'suspended (TOS / Appeal required)'
+            : targetAccount.health.status === 'validation_required'
+              ? 'requiring identity verification'
+              : 'restricted';
+        const buttons = targetAccount.health.actionUrl
+          ? [targetAccount.health.actionLabel || 'Open Link', 'Switch Anyway']
+          : ['Switch Anyway'];
+        const pick = await vscode.window.showWarningMessage(
+          `Account ${key} is flagged as ${statusLabel}: ${targetAccount.health.message}`,
+          { modal: true },
+          ...buttons,
+        );
+        if (pick === (targetAccount.health.actionLabel || 'Open Link') && targetAccount.health.actionUrl) {
+          await vscode.env.openExternal(vscode.Uri.parse(targetAccount.health.actionUrl));
+          return false;
+        }
+        if (pick !== 'Switch Anyway') {
+          return false;
+        }
+      }
+
       const storedToken = await this.store.getToken(key);
       if (!storedToken) {
         throw new Error(`No saved credentials for ${key}. Please re-add this account.`);
@@ -550,6 +587,126 @@ export class AccountManager implements vscode.Disposable {
     this.emitState();
   }
 
+  private shouldCheckHealthOnAdd(): boolean {
+    return vscode.workspace
+      .getConfiguration('antigravityAccountManager')
+      .get<boolean>('checkHealthOnAdd', true);
+  }
+
+  public async checkAccountHealth(email: string): Promise<AccountHealthInfo | null> {
+    const key = normalizeEmail(email);
+    const existingPromise = this.inFlightHealthChecks.get(key);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = this.performCheckAccountHealth(key).finally(() => {
+      this.inFlightHealthChecks.delete(key);
+    });
+    this.inFlightHealthChecks.set(key, promise);
+    return promise;
+  }
+
+  private async performCheckAccountHealth(key: string): Promise<AccountHealthInfo | null> {
+    const token = await this.store.getToken(key);
+    if (!token) {
+      const info: AccountHealthInfo = {
+        status: 'unknown_error',
+        healthy: false,
+        message: 'Missing stored credentials. Please sign in again.',
+        checkedAt: Date.now(),
+      };
+      await this.store.updateHealth(key, info);
+      this.emitState();
+      return info;
+    }
+
+    this.checkingHealthEmails.add(key);
+    this.emitState();
+
+    try {
+      const { tokenInfo: freshToken, refreshed } = await ensureFreshToken(token);
+      if (refreshed) {
+        await this.store.saveToken(key, freshToken);
+      }
+
+      const projectId = this.store.getAccount(key)?.quota?.projectId;
+      const health = await probeAccountHealth(freshToken, projectId);
+      await this.store.updateHealth(key, health);
+      this.emitState();
+      return health;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const health: AccountHealthInfo = {
+        status: 'unknown_error',
+        healthy: false,
+        message: msg,
+        checkedAt: Date.now(),
+      };
+      await this.store.updateHealth(key, health);
+      if (err instanceof OAuthPermanentError) {
+        const existingQuota = this.store.getAccount(key)?.quota;
+        await this.store.updateQuota(key, {
+          buckets: existingQuota?.buckets ?? [],
+          tierName: existingQuota?.tierName,
+          tierId: existingQuota?.tierId,
+          availableCredits: existingQuota?.availableCredits,
+          projectId: existingQuota?.projectId,
+          fetchedAt: existingQuota?.fetchedAt ?? Date.now(),
+          error: msg,
+          reauthRequired: true,
+        });
+      }
+      this.emitState();
+      return health;
+    } finally {
+      this.checkingHealthEmails.delete(key);
+      this.emitState();
+    }
+  }
+
+  public async checkAllAccountsHealth(): Promise<void> {
+    if (this.isCheckingAllHealth) {
+      return;
+    }
+    this.isCheckingAllHealth = true;
+    this.lastError = null;
+    this.emitState();
+
+    try {
+      const accounts = this.store.listAccounts();
+      const results: AccountHealthInfo[] = [];
+      for (let i = 0; i < accounts.length; i += 3) {
+        const batch = accounts.slice(i, i + 3);
+        const batchRes = await Promise.all(batch.map((acc) => this.checkAccountHealth(acc.email)));
+        for (const r of batchRes) {
+          if (r) {
+            results.push(r);
+          }
+        }
+      }
+
+      if (results.length > 0) {
+        const lockedCount = results.filter(
+          (r) =>
+            r.status === 'tos_violation' ||
+            r.status === 'validation_required' ||
+            r.status === 'region_restricted',
+        ).length;
+        const healthyCount = results.filter((r) => r.healthy).length;
+        this.lastNotice = {
+          text:
+            lockedCount > 0
+              ? `Health check: ${healthyCount} healthy, ${lockedCount} locked/restricted.`
+              : `Health check: all ${healthyCount} account(s) are healthy.`,
+        };
+      }
+    } finally {
+      this.isCheckingAllHealth = false;
+      this.emitState();
+    }
+  }
+
   public async showQuickSwitchPicker(): Promise<void> {
     const accounts = this.store.listAccounts();
     if (accounts.length === 0) {
@@ -570,9 +727,17 @@ export class AccountManager implements vscode.Disposable {
       const isActive = acc.email === this.activeEmail;
       const primary = getGeminiPrimaryQuota(acc);
       const quotaText = primary !== null ? `${primary.percent}% (${primary.shortLabel})` : 'Quota unknown';
+      const healthTag =
+        acc.health && !acc.health.healthy
+          ? acc.health.status === 'tos_violation'
+            ? ' • [LOCKED: Appeal]'
+            : acc.health.status === 'validation_required'
+              ? ' • [VERIFY REQUIRED]'
+              : ' • [RESTRICTED]'
+          : '';
       return {
         label: `${isActive ? '$(check) ' : ''}${acc.label ? `${acc.label} (${acc.email})` : acc.email}`,
-        description: `${acc.quota?.tierName ? `${acc.quota.tierName} • ` : ''}${quotaText}`,
+        description: `${acc.quota?.tierName ? `${acc.quota.tierName} • ` : ''}${quotaText}${healthTag}`,
         detail: isActive ? 'Currently active in Antigravity IDE' : 'Click to switch to this account',
         email: acc.email,
       };

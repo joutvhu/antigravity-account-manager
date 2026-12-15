@@ -4,9 +4,12 @@ import {
   ArrowRightLeft,
   Check,
   Coins,
+  ExternalLink,
   Pencil,
   Power,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import type { ManagedAccountPublic } from '../../../src/shared/types';
@@ -22,11 +25,14 @@ interface AccountCardProps {
   account: ManagedAccountPublic;
   isActive: boolean;
   isRefreshing: boolean;
+  isCheckingHealth: boolean;
   isSwitching: boolean;
   anySwitching: boolean;
   nowMs: number;
   onSwitch: (email: string, restartIde?: boolean) => void;
   onRefresh: (email: string) => void;
+  onCheckHealth: (email: string) => void;
+  onOpenExternalUrl: (url: string) => void;
   onRemove: (email: string) => void;
   onRenameLabel: (email: string, label: string) => void;
   onReauth: () => void;
@@ -36,11 +42,14 @@ export const AccountCard: React.FC<AccountCardProps> = ({
   account,
   isActive,
   isRefreshing,
+  isCheckingHealth,
   isSwitching,
   anySwitching,
   nowMs,
   onSwitch,
   onRefresh,
+  onCheckHealth,
+  onOpenExternalUrl,
   onRemove,
   onRenameLabel,
   onReauth,
@@ -50,6 +59,8 @@ export const AccountCard: React.FC<AccountCardProps> = ({
 
   const buckets = account.quota?.buckets ?? [];
   const minPct = getMinQuotaPercent(account);
+  const health = account.health;
+  const isLocked = health !== undefined && !health.healthy;
 
   const handleSaveLabel = () => {
     onRenameLabel(account.email, draftLabel);
@@ -57,7 +68,7 @@ export const AccountCard: React.FC<AccountCardProps> = ({
   };
 
   return (
-    <article className={`account-card ${isActive ? 'is-active' : ''}`}>
+    <article className={`account-card ${isActive ? 'is-active' : ''} ${isLocked ? 'is-locked' : ''}`}>
       <div className="card-header">
         <div className="identity-row">
           {account.picture ? (
@@ -130,8 +141,51 @@ export const AccountCard: React.FC<AccountCardProps> = ({
               <Coins size={11} /> {account.quota.availableCredits}
             </span>
           )}
+          {health && health.healthy && (
+            <span
+              className="badge badge-healthy"
+              title={`Inference check passed (${formatRelativeTime(health.checkedAt, nowMs)})`}
+            >
+              <ShieldCheck size={11} /> Healthy
+            </span>
+          )}
+          {health && !health.healthy && (
+            <span
+              className={`badge ${health.status === 'validation_required' ? 'badge-verify' : 'badge-locked'}`}
+              title={health.message}
+            >
+              <ShieldAlert size={11} />{' '}
+              {health.status === 'tos_violation'
+                ? 'Locked • Appeal'
+                : health.status === 'validation_required'
+                  ? 'Verify Required'
+                  : health.status === 'region_restricted'
+                    ? 'Region Locked'
+                    : 'Health Error'}
+            </span>
+          )}
         </div>
       </div>
+
+      {health && !health.healthy && (
+        <div
+          className={`health-alert ${health.status === 'validation_required' ? 'is-verify' : ''}`}
+        >
+          <div className="health-alert-body">
+            <ShieldAlert size={14} className="health-alert-icon" />
+            <span className="health-alert-msg">{health.message}</span>
+          </div>
+          {health.actionUrl && (
+            <button
+              className="btn-secondary compact health-action-btn"
+              onClick={() => onOpenExternalUrl(health.actionUrl!)}
+              title={health.actionUrl}
+            >
+              <ExternalLink size={11} /> {health.actionLabel || 'Open Appeal'}
+            </button>
+          )}
+        </div>
+      )}
 
       {account.quota?.error && (
         <div className="card-error">
@@ -194,6 +248,15 @@ export const AccountCard: React.FC<AccountCardProps> = ({
         </span>
 
         <div className="card-actions">
+          <button
+            className="icon-btn"
+            title="Check lock / service status (minimal inference probe)"
+            onClick={() => onCheckHealth(account.email)}
+            disabled={isCheckingHealth}
+          >
+            <ShieldCheck size={13} className={isCheckingHealth ? 'pulse' : ''} />
+          </button>
+
           <button
             className="icon-btn"
             title="Refresh quota"

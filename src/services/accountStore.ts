@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type {
+  AccountHealthInfo,
   AccountQuotaSnapshot,
   ManagedAccountPublic,
   OAuthTokenInfo,
@@ -87,6 +88,7 @@ export class AccountStore {
       addedAt: existing?.addedAt ?? now,
       lastUsedAt: markUsed ? now : existing?.lastUsedAt,
       quota: existing?.quota,
+      health: existing?.health,
     };
 
     state.accounts[key] = updated;
@@ -102,6 +104,17 @@ export class AccountStore {
       return;
     }
     state.accounts[key] = { ...existing, quota };
+    await this.writeState(state);
+  }
+
+  public async updateHealth(email: string, health: AccountHealthInfo): Promise<void> {
+    const key = normalizeEmail(email);
+    const state = this.readState();
+    const existing = state.accounts[key];
+    if (!existing) {
+      return;
+    }
+    state.accounts[key] = { ...existing, health };
     await this.writeState(state);
   }
 

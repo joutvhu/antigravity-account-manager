@@ -54,6 +54,12 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "antigravityAccountManager.checkAllHealth",
+        "title": "Check Account Locks & Health",
+        "category": "Antigravity Accounts",
+        "icon": "$(shield)"
+      },
+      {
         "command": "antigravityAccountManager.quickSwitch",
         "title": "Quick Switch Account...",
         "category": "Antigravity Accounts",
@@ -125,6 +131,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically capture and save the active Antigravity IDE account whenever you sign in."
+        },
+        "antigravityAccountManager.checkHealthOnAdd": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically run an inference health probe once when adding or capturing a new account to detect service locks or verification blocks."
         }
       }
     }

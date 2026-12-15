@@ -6,6 +6,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  ShieldCheck,
   Sparkles,
   UserCheck,
   X,
@@ -27,6 +28,8 @@ const EMPTY_STATE: DashboardStatePayload = {
   ideSupported: true,
   isRefreshingAll: false,
   refreshingEmails: [],
+  isCheckingAllHealth: false,
+  checkingHealthEmails: [],
   switchingEmail: null,
   lastError: null,
   lastNotice: null,
@@ -41,6 +44,8 @@ function loadCachedUiState(): DashboardStatePayload {
         ...cached,
         isRefreshingAll: false,
         refreshingEmails: [],
+        isCheckingAllHealth: false,
+        checkingHealthEmails: [],
         switchingEmail: null,
       };
     }
@@ -84,7 +89,10 @@ export const App: React.FC = () => {
 
   const bestCandidate = useMemo<ManagedAccountPublic | null>(() => {
     const others = state.accounts.filter(
-      (a) => a.email !== state.activeEmail && !a.quota?.reauthRequired,
+      (a) =>
+        a.email !== state.activeEmail &&
+        !a.quota?.reauthRequired &&
+        (!a.health || a.health.healthy),
     );
     if (others.length === 0) {
       return null;
@@ -128,6 +136,9 @@ export const App: React.FC = () => {
       if (sortMode === 'recent') {
         return (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0);
       }
+      const aLocked = a.health && !a.health.healthy ? 1 : 0;
+      const bLocked = b.health && !b.health.healthy ? 1 : 0;
+      if (aLocked !== bLocked) return aLocked - bLocked;
       const aMin = getMinQuotaPercent(a) ?? -1;
       const bMin = getMinQuotaPercent(b) ?? -1;
       if (bMin !== aMin) return bMin - aMin;
@@ -164,6 +175,15 @@ export const App: React.FC = () => {
             title="Refresh all quotas"
           >
             <RefreshCw size={14} className={state.isRefreshingAll ? 'spin' : ''} />
+          </button>
+
+          <button
+            className="icon-btn"
+            onClick={() => postMessage({ type: 'checkAllHealth' })}
+            disabled={state.isCheckingAllHealth || state.accounts.length === 0}
+            title="Probe all accounts for service locks (TOS / Appeal) or verification blocks"
+          >
+            <ShieldCheck size={14} className={state.isCheckingAllHealth ? 'pulse' : ''} />
           </button>
 
           {!isPanel && (
@@ -278,6 +298,7 @@ export const App: React.FC = () => {
               account={acc}
               isActive={acc.email === state.activeEmail}
               isRefreshing={state.refreshingEmails.includes(acc.email)}
+              isCheckingHealth={state.checkingHealthEmails.includes(acc.email)}
               isSwitching={state.switchingEmail === acc.email}
               anySwitching={state.switchingEmail !== null}
               nowMs={nowMs}
@@ -285,6 +306,8 @@ export const App: React.FC = () => {
                 postMessage({ type: 'switchAccount', email, restartIde })
               }
               onRefresh={(email) => postMessage({ type: 'refreshAccount', email })}
+              onCheckHealth={(email) => postMessage({ type: 'checkHealth', email })}
+              onOpenExternalUrl={(url) => postMessage({ type: 'openExternalUrl', url })}
               onRemove={(email) => postMessage({ type: 'removeAccount', email })}
               onRenameLabel={(email, label) =>
                 postMessage({ type: 'renameLabel', email, label })

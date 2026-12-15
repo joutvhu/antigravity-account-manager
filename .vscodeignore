@@ -2,6 +2,7 @@
 .source/**
 src/**
 webview/**
+test/**
 logs/**
 node_modules/**
 tsconfig.json

@@ -29,6 +29,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('antigravityAccountManager.refreshAllQuotas', () =>
       manager.refreshAllQuotas({ force: true }),
     ),
+    vscode.commands.registerCommand('antigravityAccountManager.checkAllHealth', () =>
+      manager.checkAllAccountsHealth(),
+    ),
     vscode.commands.registerCommand('antigravityAccountManager.quickSwitch', () =>
       manager.showQuickSwitchPicker(),
     ),

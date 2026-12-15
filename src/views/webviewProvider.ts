@@ -5,6 +5,7 @@ import type {
   WebviewToExtensionMessage,
 } from '../shared/types';
 import type { AccountManager } from '../services/accountManager';
+import { sanitizeHttpsUrl } from '../services/accountHealthService';
 
 export class AccountManagerWebviewProvider
   implements vscode.WebviewViewProvider, vscode.Disposable
@@ -101,6 +102,19 @@ export class AccountManagerWebviewProvider
       case 'refreshAccount':
         await this.manager.refreshAccountQuota(msg.email, { force: true });
         break;
+      case 'checkAllHealth':
+        await this.manager.checkAllAccountsHealth();
+        break;
+      case 'checkHealth':
+        await this.manager.checkAccountHealth(msg.email);
+        break;
+      case 'openExternalUrl': {
+        const safeUrl = sanitizeHttpsUrl(msg.url);
+        if (safeUrl) {
+          await vscode.env.openExternal(vscode.Uri.parse(safeUrl));
+        }
+        break;
+      }
       case 'switchAccount':
         await this.manager.switchAccount(msg.email, msg.restartIde);
         break;

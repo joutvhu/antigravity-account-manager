@@ -36,16 +36,28 @@ export class StatusBarManager implements vscode.Disposable {
     const displayName = active.label || shortEmail(active.email);
     const primary = getGeminiPrimaryQuota(active);
     const pct = primary?.percent ?? null;
-    const pctLabel = pct !== null ? ` • ${pct}%` : '';
+    const isLocked = active.health !== undefined && !active.health.healthy;
 
-    this.item.text = `$(account) ${displayName}${pctLabel}`;
-
-    if (pct !== null && pct === 0) {
+    if (isLocked) {
+      const tag =
+        active.health?.status === 'tos_violation'
+          ? 'Locked'
+          : active.health?.status === 'validation_required'
+            ? 'Verify'
+            : 'Restricted';
+      this.item.text = `$(error) ${displayName} • ${tag}`;
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-    } else if (pct !== null && pct <= 20) {
-      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else {
-      this.item.backgroundColor = undefined;
+      const pctLabel = pct !== null ? ` • ${pct}%` : '';
+      this.item.text = `$(account) ${displayName}${pctLabel}`;
+
+      if (pct !== null && pct === 0) {
+        this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+      } else if (pct !== null && pct <= 20) {
+        this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      } else {
+        this.item.backgroundColor = undefined;
+      }
     }
 
     this.item.tooltip = buildTooltip(active, state.accounts.length, primary?.shortLabel);
@@ -70,6 +82,9 @@ function buildTooltip(
   md.appendMarkdown(`**Antigravity Account:** \`${account.email}\`\n\n`);
   if (account.quota?.tierName) {
     md.appendMarkdown(`Plan: **${account.quota.tierName}**\n\n`);
+  }
+  if (account.health && !account.health.healthy) {
+    md.appendMarkdown(`**Health:** ${account.health.message}\n\n`);
   }
   if (primaryLabel) {
     md.appendMarkdown(`Status bar: **${primaryLabel}**\n\n`);
