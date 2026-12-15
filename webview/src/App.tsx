@@ -17,22 +17,41 @@ import type {
 } from '../../src/shared/types';
 import { AccountCard } from './components/AccountCard';
 import { getAvgQuotaPercent, getMinQuotaPercent } from './utils';
-import { postMessage } from './vscode';
+import { getVsCodeApi, postMessage } from './vscode';
 
 type SortMode = 'quota' | 'active' | 'recent';
 
-const INITIAL_STATE: DashboardStatePayload = {
+const EMPTY_STATE: DashboardStatePayload = {
   accounts: [],
   activeEmail: null,
   ideSupported: true,
   isRefreshingAll: false,
+  refreshingEmails: [],
   switchingEmail: null,
   lastError: null,
   lastNotice: null,
 };
 
+function loadCachedUiState(): DashboardStatePayload {
+  try {
+    const cached = getVsCodeApi().getState<Partial<DashboardStatePayload>>();
+    if (cached && Array.isArray(cached.accounts)) {
+      return {
+        ...EMPTY_STATE,
+        ...cached,
+        isRefreshingAll: false,
+        refreshingEmails: [],
+        switchingEmail: null,
+      };
+    }
+  } catch {
+    // Ignore invalid cached webview state
+  }
+  return EMPTY_STATE;
+}
+
 export const App: React.FC = () => {
-  const [state, setState] = useState<DashboardStatePayload>(INITIAL_STATE);
+  const [state, setState] = useState<DashboardStatePayload>(loadCachedUiState);
   const [search, setSearch] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('quota');
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -41,7 +60,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onMessage = (event: MessageEvent<ExtensionToWebviewMessage>) => {
       if (event.data?.type === 'state') {
-        setState(event.data.payload);
+        const next = {
+          ...EMPTY_STATE,
+          ...event.data.payload,
+        };
+        setState(next);
+        try {
+          getVsCodeApi().setState(next);
+        } catch {
+          // Ignore webview setState error
+        }
       }
     };
     window.addEventListener('message', onMessage);
@@ -249,6 +277,7 @@ export const App: React.FC = () => {
               key={acc.email}
               account={acc}
               isActive={acc.email === state.activeEmail}
+              isRefreshing={state.refreshingEmails.includes(acc.email)}
               isSwitching={state.switchingEmail === acc.email}
               anySwitching={state.switchingEmail !== null}
               nowMs={nowMs}

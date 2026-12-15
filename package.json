@@ -100,6 +100,12 @@
           "minimum": 0,
           "description": "Interval in minutes to automatically refresh quotas for all saved accounts (0 to disable)."
         },
+        "antigravityAccountManager.quotaCacheTtlMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "How long (in minutes) cached quota data remains valid across window reloads and background checks (0 to always fetch fresh)."
+        },
         "antigravityAccountManager.switchMode": {
           "type": "string",
           "enum": ["reloadWindow", "restartIde"],

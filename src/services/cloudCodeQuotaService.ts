@@ -339,21 +339,23 @@ export async function fetchAccountQuota(
   const reqBody = projectId ? { project: projectId } : {};
 
   let summaryResp: RetrieveUserQuotaSummaryResponse | undefined;
+  let lastError: string | undefined;
   try {
     summaryResp = await postCloudCodeUrl<RetrieveUserQuotaSummaryResponse>(
       `${DAILY_CLOUDCODE_URL}/v1internal:retrieveUserQuotaSummary`,
       tokenInfo.accessToken,
       reqBody,
     );
-  } catch {
+  } catch (err) {
     try {
       summaryResp = await postCloudCodeUrl<RetrieveUserQuotaSummaryResponse>(
         `${PROD_CLOUDCODE_URL}/v1internal:retrieveUserQuotaSummary`,
         tokenInfo.accessToken,
         reqBody,
       );
-    } catch {
-      // Fall back to fetchAvailableModels below if paid tier
+    } catch (fallbackErr) {
+      const targetErr = fallbackErr ?? err;
+      lastError = targetErr instanceof Error ? targetErr.message : String(targetErr);
     }
   }
 
@@ -365,8 +367,10 @@ export async function fetchAccountQuota(
         tokenInfo.accessToken,
         reqBody,
       );
-    } catch {
-      // Keep summary buckets if fetchAvailableModels fails
+    } catch (err) {
+      if (!lastError) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -387,6 +391,7 @@ export async function fetchAccountQuota(
     projectId,
     buckets,
     fetchedAt: Date.now(),
+    error: buckets.length === 0 ? lastError : undefined,
   };
 }
 

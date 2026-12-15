@@ -96,10 +96,10 @@ export class AccountManagerWebviewProvider
         await this.manager.captureCurrentAccount();
         break;
       case 'refreshAll':
-        await this.manager.refreshAllQuotas();
+        await this.manager.refreshAllQuotas({ force: true });
         break;
       case 'refreshAccount':
-        await this.manager.refreshAccountQuota(msg.email);
+        await this.manager.refreshAccountQuota(msg.email, { force: true });
         break;
       case 'switchAccount':
         await this.manager.switchAccount(msg.email, msg.restartIde);

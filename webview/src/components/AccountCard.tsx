@@ -21,6 +21,7 @@ import {
 interface AccountCardProps {
   account: ManagedAccountPublic;
   isActive: boolean;
+  isRefreshing: boolean;
   isSwitching: boolean;
   anySwitching: boolean;
   nowMs: number;
@@ -34,6 +35,7 @@ interface AccountCardProps {
 export const AccountCard: React.FC<AccountCardProps> = ({
   account,
   isActive,
+  isRefreshing,
   isSwitching,
   anySwitching,
   nowMs,
@@ -45,7 +47,6 @@ export const AccountCard: React.FC<AccountCardProps> = ({
 }) => {
   const [editingLabel, setEditingLabel] = useState(false);
   const [draftLabel, setDraftLabel] = useState(account.label ?? '');
-  const [refreshingSingle, setRefreshingSingle] = useState(false);
 
   const buckets = account.quota?.buckets ?? [];
   const minPct = getMinQuotaPercent(account);
@@ -53,12 +54,6 @@ export const AccountCard: React.FC<AccountCardProps> = ({
   const handleSaveLabel = () => {
     onRenameLabel(account.email, draftLabel);
     setEditingLabel(false);
-  };
-
-  const handleRefreshClick = () => {
-    setRefreshingSingle(true);
-    onRefresh(account.email);
-    setTimeout(() => setRefreshingSingle(false), 1200);
   };
 
   return (
@@ -182,24 +177,30 @@ export const AccountCard: React.FC<AccountCardProps> = ({
         </div>
       ) : (
         <div className="empty-quota">
-          {account.quota?.error ? 'Quota unavailable' : 'Fetching quota...'}
+          {isRefreshing
+            ? 'Fetching quota...'
+            : account.quota?.error
+              ? 'Quota unavailable'
+              : 'Waiting to fetch quota...'}
         </div>
       )}
 
       <div className="card-footer">
         <span className="updated-at">
           {minPct !== null ? `Min ${minPct}% • ` : ''}
-          Updated {formatRelativeTime(account.quota?.fetchedAt, nowMs)}
+          {isRefreshing
+            ? 'Refreshing...'
+            : `Updated ${formatRelativeTime(account.quota?.fetchedAt, nowMs)}`}
         </span>
 
         <div className="card-actions">
           <button
             className="icon-btn"
             title="Refresh quota"
-            onClick={handleRefreshClick}
-            disabled={refreshingSingle}
+            onClick={() => onRefresh(account.email)}
+            disabled={isRefreshing}
           >
-            <RefreshCw size={13} className={refreshingSingle ? 'spin' : ''} />
+            <RefreshCw size={13} className={isRefreshing ? 'spin' : ''} />
           </button>
 
           <button

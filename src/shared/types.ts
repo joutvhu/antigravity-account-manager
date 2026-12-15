@@ -46,6 +46,7 @@ export interface DashboardStatePayload {
   activeEmail: string | null;
   ideSupported: boolean;
   isRefreshingAll: boolean;
+  refreshingEmails: string[];
   switchingEmail: string | null;
   lastError: string | null;
   lastNotice: { text: string; showReloadAction?: boolean } | null;
