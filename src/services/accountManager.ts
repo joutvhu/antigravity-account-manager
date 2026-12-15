@@ -568,8 +568,8 @@ export class AccountManager implements vscode.Disposable {
 
     const items = accounts.map((acc) => {
       const isActive = acc.email === this.activeEmail;
-      const pct = getPrimaryQuotaPercent(acc);
-      const quotaText = pct !== null ? `${pct}% min quota` : 'Quota unknown';
+      const primary = getGeminiPrimaryQuota(acc);
+      const quotaText = primary !== null ? `${primary.percent}% (${primary.shortLabel})` : 'Quota unknown';
       return {
         label: `${isActive ? '$(check) ' : ''}${acc.label ? `${acc.label} (${acc.email})` : acc.email}`,
         description: `${acc.quota?.tierName ? `${acc.quota.tierName} • ` : ''}${quotaText}`,
@@ -611,16 +611,38 @@ export function isQuotaCacheValid(
   return true;
 }
 
-export function getPrimaryQuotaPercent(account: ManagedAccountPublic): number | null {
+export interface PrimaryQuotaInfo {
+  percent: number;
+  label: string;
+  shortLabel: string;
+}
+
+export function getGeminiPrimaryQuota(account: ManagedAccountPublic): PrimaryQuotaInfo | null {
   const buckets = account.quota?.buckets;
   if (!buckets || buckets.length === 0) {
     return null;
   }
-  let min = 100;
+  const gemini5h = buckets.find((b) => b.key === 'gemini_5h');
+  if (gemini5h) {
+    return { percent: gemini5h.remainingPercent, label: gemini5h.label, shortLabel: 'Gemini 5h' };
+  }
+  const geminiWeekly = buckets.find((b) => b.key === 'gemini_weekly');
+  if (geminiWeekly) {
+    return {
+      percent: geminiWeekly.remainingPercent,
+      label: geminiWeekly.label,
+      shortLabel: 'Gemini Weekly',
+    };
+  }
+  let min = buckets[0];
   for (const b of buckets) {
-    if (b.remainingPercent < min) {
-      min = b.remainingPercent;
+    if (b.remainingPercent < min.remainingPercent) {
+      min = b;
     }
   }
-  return min;
+  return { percent: min.remainingPercent, label: min.label, shortLabel: min.label };
+}
+
+export function getPrimaryQuotaPercent(account: ManagedAccountPublic): number | null {
+  return getGeminiPrimaryQuota(account)?.percent ?? null;
 }

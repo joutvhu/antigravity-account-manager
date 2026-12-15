@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { DashboardStatePayload, ManagedAccountPublic } from '../shared/types';
-import { getPrimaryQuotaPercent } from '../services/accountManager';
+import { getGeminiPrimaryQuota } from '../services/accountManager';
 
 export class StatusBarManager implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
@@ -34,20 +34,21 @@ export class StatusBarManager implements vscode.Disposable {
     }
 
     const displayName = active.label || shortEmail(active.email);
-    const minPct = getPrimaryQuotaPercent(active);
-    const pctLabel = minPct !== null ? ` • ${minPct}%` : '';
+    const primary = getGeminiPrimaryQuota(active);
+    const pct = primary?.percent ?? null;
+    const pctLabel = pct !== null ? ` • ${pct}%` : '';
 
     this.item.text = `$(account) ${displayName}${pctLabel}`;
 
-    if (minPct !== null && minPct === 0) {
+    if (pct !== null && pct === 0) {
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-    } else if (minPct !== null && minPct <= 20) {
+    } else if (pct !== null && pct <= 20) {
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else {
       this.item.backgroundColor = undefined;
     }
 
-    this.item.tooltip = buildTooltip(active, state.accounts.length);
+    this.item.tooltip = buildTooltip(active, state.accounts.length, primary?.shortLabel);
   }
 
   public dispose(): void {
@@ -60,11 +61,18 @@ function shortEmail(email: string): string {
   return at > 0 ? email.slice(0, at) : email;
 }
 
-function buildTooltip(account: ManagedAccountPublic, totalCount: number): vscode.MarkdownString {
+function buildTooltip(
+  account: ManagedAccountPublic,
+  totalCount: number,
+  primaryLabel?: string,
+): vscode.MarkdownString {
   const md = new vscode.MarkdownString();
   md.appendMarkdown(`**Antigravity Account:** \`${account.email}\`\n\n`);
   if (account.quota?.tierName) {
     md.appendMarkdown(`Plan: **${account.quota.tierName}**\n\n`);
+  }
+  if (primaryLabel) {
+    md.appendMarkdown(`Status bar: **${primaryLabel}**\n\n`);
   }
   const buckets = account.quota?.buckets ?? [];
   if (buckets.length > 0) {
