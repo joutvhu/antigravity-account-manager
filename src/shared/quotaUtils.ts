@@ -115,15 +115,7 @@ export function getQuotaSummary(account: ManagedAccountPublic): QuotaSummary {
   const avgPercent = getAvgQuotaPercent(account)!;
   const primary = getGeminiPrimaryQuota(account)!;
   const breakdown = buckets.map(formatBucketShort).join(' · ');
-
-  let headline: string;
-  if (buckets.length === 1) {
-    headline = `${primary.percent}% (${primary.shortLabel})`;
-  } else if (minPercent === primary.percent) {
-    headline = `Min ${minPercent}% (${primary.shortLabel})`;
-  } else {
-    headline = `Min ${minPercent}% · ${primary.percent}% (${primary.shortLabel})`;
-  }
+  const headline = `${primary.percent}% (${primary.shortLabel})`;
 
   return {
     minPercent,

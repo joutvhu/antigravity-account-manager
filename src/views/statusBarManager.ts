@@ -46,7 +46,7 @@ export class StatusBarManager implements vscode.Disposable {
 
     const displayName = active.label || shortEmail(active.email);
     const summary = getQuotaSummary(active);
-    const pct = summary.minPercent;
+    const pct = summary.primary?.percent ?? null;
     const isLocked = active.health !== undefined && !active.health.healthy;
 
     if (isLocked) {
