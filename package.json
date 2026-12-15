@@ -4,6 +4,19 @@
   "description": "Manage multiple Google Antigravity accounts, monitor real-time model quotas, and switch accounts in one click.",
   "version": "0.2.0",
   "publisher": "joutvhu",
+  "license": "MIT",
+  "author": {
+    "name": "Giáo Hồ",
+    "email": "joutvhu@gmail.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/joutvhu/antigravity-account-manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/joutvhu/antigravity-account-manager/issues"
+  },
+  "homepage": "https://github.com/joutvhu/antigravity-account-manager#readme",
   "icon": "resources/icon.png",
   "engines": {
     "vscode": "^1.95.0"
@@ -11,6 +24,13 @@
   "categories": [
     "Other",
     "AI"
+  ],
+  "keywords": [
+    "antigravity",
+    "gemini",
+    "account-manager",
+    "quota",
+    "ai"
   ],
   "activationEvents": [
     "onStartupFinished"

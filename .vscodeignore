@@ -9,5 +9,6 @@ tsconfig.json
 esbuild.mjs
 .gitignore
 **/*.map
+**/*.vsix
 !dist/**
 !resources/**
