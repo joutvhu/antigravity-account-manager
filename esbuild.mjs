@@ -28,7 +28,7 @@ const extensionConfig = {
 
 /** @type {import('esbuild').BuildOptions} */
 const webviewConfig = {
-  entryPoints: ['webview/src/main.tsx'],
+  entryPoints: ['webview/src/main.ts'],
   bundle: true,
   outfile: 'dist/webview.js',
   format: 'iife',
@@ -36,9 +36,6 @@ const webviewConfig = {
   target: 'es2022',
   sourcemap: true,
   minify: !watch,
-  define: {
-    'process.env.NODE_ENV': watch ? '"development"' : '"production"',
-  },
 };
 
 async function run() {

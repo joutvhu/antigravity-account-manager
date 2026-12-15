@@ -1,48 +1,48 @@
 # Antigravity Account Manager
 
-Extension dành cho **Antigravity IDE** (và các editor tương thích VS Code) giúp quản lý nhiều tài khoản Google Antigravity, theo dõi quota theo thời gian thực, phát hiện tài khoản bị khóa dịch vụ (TOS / Appeal hoặc yêu cầu xác minh), và chuyển đổi tài khoản chỉ với 1 lần click.
+A VS Code / **Antigravity IDE** extension for managing multiple Google Antigravity accounts, monitoring real-time model quotas across 4 usage buckets, detecting service locks (TOS / Appeal or identity verification blocks), and switching accounts in one click.
 
 ---
 
-## Tính năng chính
+## Key Features
 
-- **Quản lý nhiều tài khoản & tự động đồng bộ**
-  - **Auto-Capture**: Tự động phát hiện và lưu tài khoản đang đăng nhập trong Antigravity IDE (đọc từ `antigravityUnifiedStateSync`, Language Server cục bộ và OS Credential Manager `gemini:antigravity`).
-  - **Add Account**: Đăng nhập thêm nhiều tài khoản Google thông qua luồng OAuth loopback cục bộ ngay trong trình duyệt mà không làm gián đoạn phiên đang dùng.
-  - **Nickname & Tìm kiếm**: Đặt tên gợi nhớ cho từng tài khoản (ví dụ `Work`, `Personal #2`), lọc nhanh và sắp xếp theo *Highest Quota*, *Active First*, hoặc *Recently Used*.
+- **Multi-Account Management & Auto-Sync**
+  - **Auto-Capture**: Automatically detects and saves the active Antigravity IDE account via `antigravityUnifiedStateSync`, the local Language Server, and the OS Credential Manager (`gemini:antigravity`).
+  - **Add Account**: Connect additional Google accounts via a local loopback OAuth flow in your browser without interrupting your active IDE session.
+  - **Nicknames & Filtering**: Assign custom nicknames (e.g. `Work`, `Personal #2`), filter by email/label, and sort by *Highest Quota*, *Active First*, or *Recently Used*.
 
-- **Theo dõi Quota 4 nhóm (Buckets) & AI Credits**
-  - Hiển thị trực quan tiến độ còn lại kèm thời gian đếm ngược tới lúc reset cho 4 nhóm chuẩn:
+- **4-Bucket Quota Monitoring & AI Credits**
+  - Visual progress bars with live reset countdowns for all 4 Antigravity quota buckets:
     - `Gemini (5h)` & `Gemini (Weekly)`
     - `Claude / GPT (5h)` & `Claude / GPT (Weekly)`
-  - Hiển thị gói tài khoản (`tierName`) và số **AI Credits** (`GOOGLE_ONE_AI`) nếu có.
-  - Tự động gợi ý **Best alternative** khi tài khoản đang dùng giảm xuống $\le 20\%$ quota (tự loại bỏ các tài khoản đang bị khóa/cần xác minh).
+  - Displays account plan tier (`tierName`) and available **AI Credits** (`GOOGLE_ONE_AI`).
+  - Automatically surfaces a **Best alternative** recommendation banner when the active account drops to $\le 20\%$ quota (excluding locked or unverified accounts).
 
-- **Chuyển tài khoản nhanh (1-Click Switch)**
-  - Hỗ trợ 2 chế độ:
-    - **Reload Window (`reloadWindow`, mặc định)**: Cập nhật OS Credential Manager (`gemini:antigravity`) + `antigravityUnifiedStateSync` trong RAM và reload cửa sổ hiện tại (~1.5 giây) để khởi động lại `agy` Language Server mà không đóng các cửa sổ/terminal khác.
-    - **Full IDE Restart (`restartIde`)**: Lưu workspace, đóng IDE sạch sẽ, cập nhật `state.vscdb` (via `sql.js` + protobuf) và tự mở lại IDE để đồng bộ toàn bộ các cửa sổ.
+- **1-Click Account Switching**
+  - Supports two switching modes:
+    - **Reload Window (`reloadWindow`, default)**: Updates the OS Credential Manager (`gemini:antigravity`) + in-memory `antigravityUnifiedStateSync`, then reloads only the active IDE window (~1.5s) to respawn the `agy` Language Server without closing other windows or terminals.
+    - **Full IDE Restart (`restartIde`)**: Saves open files, cleanly closes Antigravity IDE, updates `state.vscdb` (via `sql.js` + protobuf), and relaunches the IDE for full cross-window synchronization.
 
-- **Kiểm tra khóa dịch vụ & Appeal (`Check Health`)**
-  - Thực hiện inference probe tối thiểu (`v1internal:generateContent` với `gemini-2.5-flash`) để phát hiện các trạng thái mà API quota thông thường không báo:
-    - `tos_violation` (**Locked • Appeal**): Tài khoản bị đình chỉ dịch vụ — trích xuất trực tiếp `appeal_url` (hoặc fallback `https://antigravity.google.com/appeal`) kèm nút mở nhanh trình duyệt.
-    - `validation_required` (**Verify Required**): Yêu cầu xác minh danh tính Google — trích xuất `validation_url` để xác minh ngay.
-    - `region_restricted` (**Region Locked**): Bị giới hạn khu vực/IP.
-    - `quota_exhausted` (`429`): Phân biệt rõ hết quota tạm thời với khóa tài khoản (`healthy: true`).
+- **Service Lock & Appeal Detection (`Check Health`)**
+  - Runs a lightweight inference probe (`v1internal:generateContent` using `gemini-2.5-flash`) to catch account restrictions that quota endpoints alone do not report:
+    - `tos_violation` (**Locked • Appeal**): Service disabled for Terms of Service violation — extracts `appeal_url` (or falls back to `https://antigravity.google.com/appeal`) with a 1-click button to open the appeal page.
+    - `validation_required` (**Verify Required**): Google requires interactive identity verification — extracts `validation_url` for immediate browser verification.
+    - `region_restricted` (**Region Locked**): Current IP/region is unsupported.
+    - `quota_exhausted` (`429`): Clearly distinguishes temporary quota exhaustion from account locks (`healthy: true`).
 
-- **Giao diện React & Status Bar**
-  - Activity Bar Sidebar + Editor Dashboard Tab đầy đủ (`Open Account Manager Tab`).
-  - Status Bar hiển thị tài khoản đang active + % quota Gemini (hoặc cảnh báo `Locked` / `Verify` nếu tài khoản gặp sự cố); click vào Status Bar để mở Quick Switcher.
+- **Webview UI & Status Bar**
+  - Native theme-aware Activity Bar Sidebar and full-width Editor Dashboard (`Open Account Manager Tab`).
+  - Status Bar item showing the active account and primary Gemini quota percentage (or `Locked` / `Verify` alert badge); clicking opens the Quick Switch picker.
 
 ---
 
-## Cài đặt & Phát triển
+## Installation & Development
 
-### Yêu cầu
+### Prerequisites
 - **Node.js** >= 20
-- **Antigravity IDE** (hoặc VS Code `^1.95.0`)
+- **Antigravity IDE** (or VS Code `^1.95.0`)
 
-### Chạy thử ở chế độ phát triển (Extension Development Host)
+### Run in Development (Extension Development Host)
 
 ```powershell
 npm install
@@ -50,22 +50,22 @@ npm run typecheck
 npm run build
 ```
 
-Mở thư mục project trong Antigravity IDE và nhấn **`F5`** (đã cấu hình sẵn trong `.vscode/launch.json`) để mở cửa sổ Extension Development Host.
+Open this folder in Antigravity IDE and press **`F5`** (configured in `.vscode/launch.json`) to launch an Extension Development Host window.
 
-Để tự động rebuild khi sửa code:
+For continuous rebuilds during development:
 
 ```powershell
 npm run watch
 ```
 
-### Đóng gói & Cài đặt `.vsix`
+### Package & Install `.vsix`
 
 ```powershell
 npm run package
 ```
 
-Lệnh trên sẽ build `dist/` và tạo file `antigravity-account-manager-0.1.0.vsix`. Cài đặt vào Antigravity IDE bằng một trong hai cách:
-- Giao diện: **Extensions (`Ctrl+Shift+X`) $\rightarrow$ `...` $\rightarrow$ Install from VSIX...**
+This builds `dist/` and produces `antigravity-account-manager-0.1.0.vsix`. Install it in Antigravity IDE using either method:
+- UI: **Extensions (`Ctrl+Shift+X`) $\rightarrow$ `...` $\rightarrow$ Install from VSIX...**
 - CLI:
   ```powershell
   antigravity-ide --install-extension antigravity-account-manager-0.1.0.vsix
@@ -73,32 +73,32 @@ Lệnh trên sẽ build `dist/` và tạo file `antigravity-account-manager-0.1.
 
 ---
 
-## Hướng dẫn sử dụng nhanh
+## Quick Start
 
-1. Mở icon **Antigravity Accounts** trên thanh Activity Bar bên trái.
-2. Bấm **Capture** để lưu tài khoản đang đăng nhập trong IDE, hoặc **Add Account** để đăng nhập thêm các tài khoản Google khác.
-3. Bấm biểu tượng **Refresh** để cập nhật quota của tất cả tài khoản.
-4. Bấm biểu tượng **Shield** (trên thanh công cụ hoặc trên từng thẻ tài khoản) để kiểm tra xem tài khoản có bị khóa dịch vụ (`https://antigravity.google.com/appeal`) hay yêu cầu xác minh hay không.
-5. Bấm **Switch** trên thẻ tài khoản muốn dùng để chuyển sang và làm việc tiếp (hoặc nút nguồn **Power** để dùng chế độ restart toàn bộ IDE).
+1. Click the **Antigravity Accounts** icon in the left Activity Bar.
+2. Click **Capture** to save your currently signed-in IDE account, or **Add Account** to sign in with additional Google accounts.
+3. Click the **Refresh** icon to fetch quotas across all saved accounts.
+4. Click the **Shield** icon (in the toolbar or on any account card) to probe for service locks (`https://antigravity.google.com/appeal`) or verification challenges.
+5. Click **Switch** on any target account to switch and continue working (or use the **Power** icon for a full IDE restart).
 
 ---
 
-## Cấu hình (Settings)
+## Configuration
 
-| Key | Kiểu | Mặc định | Mô tả |
+| Setting | Type | Default | Description |
 |---|---|---|---|
-| `antigravityAccountManager.autoRefreshMinutes` | `number` | `5` | Chu kỳ tự động làm mới quota (phút). Đặt `0` để tắt. |
-| `antigravityAccountManager.quotaCacheTtlMinutes` | `number` | `5` | Thời gian giữ cache quota giữa các lần reload cửa sổ (phút). |
-| `antigravityAccountManager.switchMode` | `"reloadWindow" \| "restartIde"` | `"reloadWindow"` | Cách áp dụng tài khoản mới cho Antigravity IDE. |
-| `antigravityAccountManager.confirmBeforeRestart` | `boolean` | `false` | Hiển thị hộp thoại xác nhận trước khi restart toàn bộ IDE. |
-| `antigravityAccountManager.autoCaptureActiveAccount` | `boolean` | `true` | Tự động lưu tài khoản đang active mỗi khi đăng nhập trên IDE. |
-| `antigravityAccountManager.checkHealthOnAdd` | `boolean` | `true` | Tự động probe kiểm tra lock/xác minh 1 lần khi thêm hoặc capture tài khoản mới. |
+| `antigravityAccountManager.autoRefreshMinutes` | `number` | `5` | Interval (in minutes) to automatically refresh quotas for all saved accounts (`0` to disable). |
+| `antigravityAccountManager.quotaCacheTtlMinutes` | `number` | `5` | How long (in minutes) cached quota snapshots remain valid across reloads (`0` to always fetch fresh). |
+| `antigravityAccountManager.switchMode` | `"reloadWindow" \| "restartIde"` | `"reloadWindow"` | Strategy used when switching accounts in Antigravity IDE. |
+| `antigravityAccountManager.confirmBeforeRestart` | `boolean` | `false` | Show a modal confirmation dialog before restarting the IDE when `switchMode` is `restartIde`. |
+| `antigravityAccountManager.autoCaptureActiveAccount` | `boolean` | `true` | Automatically capture and save the active account whenever you sign in on the IDE. |
+| `antigravityAccountManager.checkHealthOnAdd` | `boolean` | `true` | Automatically run a single inference health probe when adding or capturing a new account. |
 
 ---
 
-## Lệnh (Commands)
+## Commands
 
-| Command ID | Tiêu đề |
+| Command ID | Title |
 |---|---|
 | `antigravityAccountManager.addAccount` | Add Google Account |
 | `antigravityAccountManager.captureCurrent` | Capture Active Account |
@@ -110,35 +110,35 @@ Lệnh trên sẽ build `dist/` và tạo file `antigravity-account-manager-0.1.
 
 ---
 
-## Kiến trúc & Bảo mật
+## Architecture & Security
 
 ```text
 ├── src/
-│   ├── extension.ts                  # Entry point, đăng ký commands & views
-│   ├── shared/types.ts               # Shared types giữa Extension Host & React UI
+│   ├── extension.ts                  # Entry point, command & view registration
+│   ├── shared/types.ts               # Shared TypeScript types for Extension Host & Webview UI
 │   ├── services/
-│   │   ├── accountManager.ts         # Điều phối state, auto-capture, switch, refresh & health
-│   │   ├── accountStore.ts           # Lưu token (SecretStorage) & metadata/cache (globalState)
-│   │   ├── antigravityApi.ts         # Wrapper cho vscode.antigravityUnifiedStateSync
-│   │   ├── oauthService.ts           # Google OAuth loopback & refresh token
-│   │   ├── cloudCodeQuotaService.ts  # Query CloudCode API (4 buckets) & local LS fallback
-│   │   ├── accountHealthService.ts   # Inference probe phát hiện TOS lock / verification
-│   │   ├── osCredentialService.ts    # Đọc/ghi OS Keyring (gemini:antigravity)
+│   │   ├── accountManager.ts         # State coordinator, auto-capture, switch, refresh & health
+│   │   ├── accountStore.ts           # Token storage (SecretStorage) & metadata cache (globalState)
+│   │   ├── antigravityApi.ts         # Wrapper for vscode.antigravityUnifiedStateSync
+│   │   ├── oauthService.ts           # Google OAuth loopback flow & token refresh
+│   │   ├── cloudCodeQuotaService.ts  # CloudCode API 4-bucket quota parser & local LS fallback
+│   │   ├── accountHealthService.ts   # Inference probe for TOS lock / verification detection
+│   │   ├── osCredentialService.ts    # OS Keyring reader/writer (gemini:antigravity)
 │   │   ├── ideSwitchService.ts       # Full IDE restart & state.vscdb writer (sql.js)
-│   │   └── protobufUtils.ts          # Encode/decode protobuf cho UnifiedStateSync
+│   │   └── protobufUtils.ts          # Protobuf encoder/decoder for UnifiedStateSync
 │   └── views/
 │       ├── webviewProvider.ts        # Sidebar WebviewView & Dashboard WebviewPanel
-│       └── statusBarManager.ts       # Status Bar item & tooltip
-├── webview/src/                      # React UI (App, AccountCard, CSS theme-aware)
+│       └── statusBarManager.ts       # Status Bar item & markdown tooltip
+├── webview/src/                      # Vanilla TypeScript UI (zero-framework, theme-aware CSS)
 └── test/                             # Unit tests (node:test)
 ```
 
-- **Lưu trữ bảo mật**: `accessToken` và `refreshToken` được mã hóa qua `vscode.SecretStorage` (OS Keychain/Credential Manager), không ghi plaintext vào `globalState`.
-- **Webview CSP**: Sử dụng `nonce` ngẫu nhiên và `webview.cspSource`; mọi liên kết ngoài mở từ Webview đều được kiểm tra giao thức `https://` qua `sanitizeHttpsUrl()`.
+- **Credential Security**: `accessToken` and `refreshToken` are stored encrypted via `vscode.SecretStorage` (OS Keychain / Windows Credential Manager) and never written in plaintext to `globalState`.
+- **Webview CSP**: Enforces a strict Content Security Policy with a per-render `nonce` and `webview.cspSource`; external links opened from the webview are validated to allow `https://` URLs only via `sanitizeHttpsUrl()`.
 
 ---
 
-## Kiểm thử
+## Testing & Build
 
 ```powershell
 node --test "test/accountHealthService.test.ts"
