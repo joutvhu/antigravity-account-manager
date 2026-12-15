@@ -37,7 +37,7 @@ describe('getQuotaSummary', () => {
     const summary = getQuotaSummary(acc);
     assert.equal(summary.minPercent, 50);
     assert.equal(summary.primary?.percent, 79);
-    assert.equal(summary.headline, 'Min 50% · 79% (Gemini 5h)');
+    assert.equal(summary.headline, '79% (Gemini 5h)');
     assert.match(summary.breakdown ?? '', /Claude\/GPT Weekly: 50%/);
   });
 
