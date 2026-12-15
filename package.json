@@ -2,8 +2,8 @@
   "name": "antigravity-account-manager",
   "displayName": "Antigravity Account Manager",
   "description": "Manage multiple Google Antigravity accounts, monitor real-time model quotas, and switch accounts in one click.",
-  "version": "0.1.0",
-  "publisher": "local-dev",
+  "version": "0.2.0",
+  "publisher": "joutvhu",
   "engines": {
     "vscode": "^1.95.0"
   },
@@ -76,6 +76,42 @@
         "title": "Reload IDE Window",
         "category": "Antigravity Accounts",
         "icon": "$(sync)"
+      },
+      {
+        "command": "antigravityAccountManager.restoreRollback",
+        "title": "Restore Previous Session",
+        "category": "Antigravity Accounts",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "antigravityAccountManager.importChromeProfiles",
+        "title": "Import Accounts from Chrome Profiles...",
+        "category": "Antigravity Accounts",
+        "icon": "$(browser)"
+      },
+      {
+        "command": "antigravityAccountManager.bindWorkspaceAccount",
+        "title": "Bind Account to Current Workspace...",
+        "category": "Antigravity Accounts",
+        "icon": "$(pinned)"
+      },
+      {
+        "command": "antigravityAccountManager.exportAccounts",
+        "title": "Export Accounts Backup (JSON)",
+        "category": "Antigravity Accounts",
+        "icon": "$(export)"
+      },
+      {
+        "command": "antigravityAccountManager.importAccounts",
+        "title": "Import Accounts Backup (JSON)",
+        "category": "Antigravity Accounts",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "antigravityAccountManager.cleanIdeCache",
+        "title": "Clean Antigravity Cache...",
+        "category": "Antigravity Accounts",
+        "icon": "$(trash)"
       }
     ],
     "menus": {
@@ -114,13 +150,60 @@
         },
         "antigravityAccountManager.switchMode": {
           "type": "string",
-          "enum": ["reloadWindow", "restartIde"],
+          "enum": ["inPlace", "reloadWindow", "restartIde"],
           "enumDescriptions": [
+            "Switch accounts in-place without reloading the window (falls back to reloadWindow if unavailable).",
             "Reload only the active IDE window (~1.5s) to respawn the language server without closing the IDE or terminals.",
             "Quit and relaunch the entire Antigravity IDE application (guaranteed full reset across all windows)."
           ],
           "default": "reloadWindow",
           "description": "How account switching updates the running Antigravity IDE."
+        },
+        "antigravityAccountManager.autoSwitchMode": {
+          "type": "string",
+          "enum": ["off", "prompt", "auto"],
+          "enumDescriptions": [
+            "Only show the best alternative recommendation banner in the sidebar.",
+            "Show an actionable prompt when the active account drops to or below the threshold.",
+            "Automatically switch to the best available account when the active account drops to or below the threshold."
+          ],
+          "default": "prompt",
+          "description": "Behavior when the active account quota drops to or below the threshold."
+        },
+        "antigravityAccountManager.autoSwitchThreshold": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 50,
+          "description": "Quota percentage threshold (0-50) that triggers Auto-Switch or the switch prompt."
+        },
+        "antigravityAccountManager.autoSwitchBucket": {
+          "type": "string",
+          "enum": ["any", "gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"],
+          "default": "any",
+          "description": "Which quota bucket is watched for Auto-Switch triggers."
+        },
+        "antigravityAccountManager.notifyOnQuotaReset": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notification when an exhausted account resets back to high quota."
+        },
+        "antigravityAccountManager.enableIdleDrainWarning": {
+          "type": "boolean",
+          "default": true,
+          "description": "Warn if active account quota drops significantly while the IDE window is unfocused or idle."
+        },
+        "antigravityAccountManager.cacheKeepCount": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Number of most recently active brain tasks and orphan conversations to keep when cleaning IDE cache."
+        },
+        "antigravityAccountManager.showContextInStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the active conversation's context window usage percentage in the bottom Status Bar."
         },
         "antigravityAccountManager.confirmBeforeRestart": {
           "type": "boolean",

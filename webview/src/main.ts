@@ -18,6 +18,7 @@ const EMPTY_STATE: DashboardStatePayload = {
   accounts: [],
   activeEmail: null,
   ideSupported: true,
+  switchMode: 'reloadWindow',
   isRefreshingAll: false,
   refreshingEmails: [],
   isCheckingAllHealth: false,
@@ -50,9 +51,12 @@ function loadCachedUiState(): DashboardStatePayload {
 class AccountManagerApp {
   private state: DashboardStatePayload = loadCachedUiState();
   private search = '';
+  private groupFilter = '';
   private sortMode: SortMode = 'quota';
   private editingEmail: string | null = null;
   private draftLabel = '';
+  private editingGroupEmail: string | null = null;
+  private draftGroup = '';
   private nowMs = Date.now();
 
   private readonly root: HTMLElement;
@@ -63,6 +67,7 @@ class AccountManagerApp {
   private accountsSlot!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private searchClearBtn!: HTMLButtonElement;
+  private groupSelect!: HTMLSelectElement;
   private sortSelect!: HTMLSelectElement;
   private refreshAllBtn!: HTMLButtonElement;
   private checkAllHealthBtn!: HTMLButtonElement;
@@ -81,6 +86,7 @@ class AccountManagerApp {
     this.accountsSlot = this.root.querySelector<HTMLElement>('#accounts-slot')!;
     this.searchInput = this.root.querySelector<HTMLInputElement>('#search-input')!;
     this.searchClearBtn = this.root.querySelector<HTMLButtonElement>('#search-clear')!;
+    this.groupSelect = this.root.querySelector<HTMLSelectElement>('#group-select')!;
     this.sortSelect = this.root.querySelector<HTMLSelectElement>('#sort-select')!;
     this.refreshAllBtn = this.root.querySelector<HTMLButtonElement>('#btn-refresh-all')!;
     this.checkAllHealthBtn = this.root.querySelector<HTMLButtonElement>('#btn-check-all-health')!;
@@ -100,7 +106,7 @@ class AccountManagerApp {
         } catch {
           // Ignore webview setState error
         }
-        if (this.editingEmail) {
+        if (this.editingEmail || this.editingGroupEmail) {
           this.updateToolbarState();
         } else {
           this.render();
@@ -112,7 +118,7 @@ class AccountManagerApp {
 
     window.setInterval(() => {
       this.nowMs = Date.now();
-      if (!this.editingEmail) {
+      if (!this.editingEmail && !this.editingGroupEmail) {
         this.renderDynamicSections();
       }
     }, 30_000);
@@ -130,6 +136,11 @@ class AccountManagerApp {
       this.searchInput.value = '';
       this.searchClearBtn.hidden = true;
       this.searchInput.focus();
+      this.renderAccountsOnly();
+    });
+
+    this.groupSelect.addEventListener('change', () => {
+      this.groupFilter = this.groupSelect.value;
       this.renderAccountsOnly();
     });
 
@@ -156,6 +167,18 @@ class AccountManagerApp {
         case 'captureCurrent':
           postMessage({ type: 'captureCurrent' });
           break;
+        case 'importChromeProfiles':
+          postMessage({ type: 'importChromeProfiles' });
+          break;
+        case 'bindWorkspace':
+          postMessage({ type: 'bindWorkspace' });
+          break;
+        case 'exportAccounts':
+          postMessage({ type: 'exportAccounts' });
+          break;
+        case 'importAccounts':
+          postMessage({ type: 'importAccounts' });
+          break;
         case 'refreshAll':
           postMessage({ type: 'refreshAll' });
           break;
@@ -165,11 +188,26 @@ class AccountManagerApp {
         case 'openDashboard':
           postMessage({ type: 'openDashboard' });
           break;
+        case 'openMoreMenu':
+          postMessage({ type: 'openMoreMenu' });
+          break;
         case 'reloadWindow':
           postMessage({ type: 'reloadWindow' });
           break;
+        case 'restoreRollback':
+          postMessage({ type: 'restoreRollback' });
+          break;
         case 'dismissNotice':
           postMessage({ type: 'dismissNotice' });
+          break;
+        case 'dismissIdleDrain':
+          postMessage({ type: 'dismissIdleDrain' });
+          break;
+        case 'acceptAutoSwitch':
+          if (email) postMessage({ type: 'acceptAutoSwitch', email });
+          break;
+        case 'snoozeAutoSwitch':
+          postMessage({ type: 'snoozeAutoSwitch' });
           break;
         case 'refreshAccount':
           if (email) postMessage({ type: 'refreshAccount', email });
@@ -186,27 +224,44 @@ class AccountManagerApp {
         case 'switchAccountRestart':
           if (email) postMessage({ type: 'switchAccount', email, restartIde: true });
           break;
+        case 'togglePin':
+          if (email) postMessage({ type: 'togglePin', email });
+          break;
         case 'openExternalUrl':
           if (url) postMessage({ type: 'openExternalUrl', url });
           break;
         case 'startRename': {
           const acc = this.state.accounts.find((a) => a.email === email);
           if (acc) {
+            this.editingGroupEmail = null;
             this.editingEmail = email;
             this.draftLabel = acc.label ?? '';
             this.renderAccountsOnly();
-            this.focusLabelInput();
+            this.focusInput('.label-input');
+          }
+          break;
+        }
+        case 'startGroup': {
+          const acc = this.state.accounts.find((a) => a.email === email);
+          if (acc) {
+            this.editingEmail = null;
+            this.editingGroupEmail = email;
+            this.draftGroup = acc.group ?? '';
+            this.renderAccountsOnly();
+            this.focusInput('.group-input');
           }
           break;
         }
       }
     });
 
-    // Delegated inline label editing events
+    // Delegated inline label & group editing events
     this.accountsSlot.addEventListener('input', (event) => {
       const input = event.target as HTMLElement | null;
       if (input instanceof HTMLInputElement && input.classList.contains('label-input')) {
         this.draftLabel = input.value;
+      } else if (input instanceof HTMLInputElement && input.classList.contains('group-input')) {
+        this.draftGroup = input.value;
       }
     });
 
@@ -215,18 +270,22 @@ class AccountManagerApp {
       if (form instanceof HTMLFormElement && form.classList.contains('label-form')) {
         event.preventDefault();
         this.commitRename();
+      } else if (form instanceof HTMLFormElement && form.classList.contains('group-form')) {
+        event.preventDefault();
+        this.commitGroup();
       }
     });
 
     this.accountsSlot.addEventListener('keydown', (event) => {
       const input = event.target as HTMLElement | null;
-      if (
-        input instanceof HTMLInputElement &&
-        input.classList.contains('label-input') &&
-        event.key === 'Escape'
-      ) {
-        event.preventDefault();
-        this.cancelRename();
+      if (input instanceof HTMLInputElement && event.key === 'Escape') {
+        if (input.classList.contains('label-input')) {
+          event.preventDefault();
+          this.cancelRename();
+        } else if (input.classList.contains('group-input')) {
+          event.preventDefault();
+          this.cancelGroup();
+        }
       }
     });
 
@@ -236,14 +295,16 @@ class AccountManagerApp {
         const input = event.target as HTMLElement | null;
         if (input instanceof HTMLInputElement && input.classList.contains('label-input')) {
           this.commitRename();
+        } else if (input instanceof HTMLInputElement && input.classList.contains('group-input')) {
+          this.commitGroup();
         }
       },
       true,
     );
   }
 
-  private focusLabelInput(): void {
-    const input = this.accountsSlot.querySelector<HTMLInputElement>('.label-input');
+  private focusInput(selector: string): void {
+    const input = this.accountsSlot.querySelector<HTMLInputElement>(selector);
     if (input) {
       input.focus();
       input.select();
@@ -265,6 +326,24 @@ class AccountManagerApp {
   private cancelRename(): void {
     this.editingEmail = null;
     this.draftLabel = '';
+    this.renderAccountsOnly();
+  }
+
+  private commitGroup(): void {
+    const email = this.editingGroupEmail;
+    if (!email) {
+      return;
+    }
+    const group = this.draftGroup;
+    this.editingGroupEmail = null;
+    this.draftGroup = '';
+    postMessage({ type: 'setAccountGroup', email, group });
+    this.renderAccountsOnly();
+  }
+
+  private cancelGroup(): void {
+    this.editingGroupEmail = null;
+    this.draftGroup = '';
     this.renderAccountsOnly();
   }
 
@@ -293,20 +372,29 @@ class AccountManagerApp {
 
   private getFilteredAccounts(): ManagedAccountPublic[] {
     const q = this.search.trim().toLowerCase();
-    const list = q
-      ? this.state.accounts.filter(
-          (a) =>
-            a.email.toLowerCase().includes(q) ||
-            (a.label ?? '').toLowerCase().includes(q) ||
-            (a.name ?? '').toLowerCase().includes(q),
-        )
-      : [...this.state.accounts];
+    const g = this.groupFilter.trim().toLowerCase();
+    const list = this.state.accounts.filter((a) => {
+      if (g && (a.group ?? '').trim().toLowerCase() !== g) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
+      return (
+        a.email.toLowerCase().includes(q) ||
+        (a.label ?? '').toLowerCase().includes(q) ||
+        (a.group ?? '').toLowerCase().includes(q) ||
+        (a.name ?? '').toLowerCase().includes(q)
+      );
+    });
 
     list.sort((a, b) => {
       if (this.sortMode === 'active') {
         if (a.email === this.state.activeEmail) return -1;
         if (b.email === this.state.activeEmail) return 1;
       }
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
       if (this.sortMode === 'recent') {
         return (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0);
       }
@@ -317,6 +405,34 @@ class AccountManagerApp {
     });
 
     return list;
+  }
+
+  private updateGroupSelect(): void {
+    const groups = Array.from(
+      new Set(
+        this.state.accounts
+          .map((a) => (a.group ?? '').trim())
+          .filter((g) => g.length > 0),
+      ),
+    ).sort((a, b) => a.localeCompare(b));
+
+    if (groups.length === 0) {
+      this.groupFilter = '';
+      this.groupSelect.hidden = true;
+      return;
+    }
+
+    this.groupSelect.hidden = false;
+    const prev = this.groupFilter;
+    this.groupSelect.innerHTML = [
+      '<option value="">All Groups</option>',
+      ...groups.map((g) => {
+        const escaped = g.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+        return `<option value="${escaped}">${escaped}</option>`;
+      }),
+    ].join('');
+    this.groupFilter = groups.includes(prev) ? prev : '';
+    this.groupSelect.value = this.groupFilter;
   }
 
   private updateToolbarState(): void {
@@ -334,18 +450,21 @@ class AccountManagerApp {
 
   private renderAccountsOnly(): void {
     const filtered = this.getFilteredAccounts();
-    const hasSearch = this.search.trim().length > 0;
+    const hasSearch = this.search.trim().length > 0 || this.groupFilter.length > 0;
     this.accountsSlot.innerHTML = renderAccounts(
       filtered,
       this.state,
       this.editingEmail,
       this.draftLabel,
+      this.editingGroupEmail,
+      this.draftGroup,
       this.nowMs,
       hasSearch,
     );
   }
 
   private renderDynamicSections(): void {
+    this.updateGroupSelect();
     const summaryHtml = renderSummary(this.state.accounts, this.state.activeEmail);
     this.summarySlot.innerHTML = summaryHtml;
     this.summarySlot.hidden = summaryHtml.length === 0;

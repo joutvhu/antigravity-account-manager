@@ -76,6 +76,15 @@ export function renderShell(isPanel: boolean): string {
                   </button>`
                 : ''
             }
+
+            <button
+              type="button"
+              class="icon-btn"
+              data-action="openMoreMenu"
+              title="More actions (Chrome import, workspace binding, backup, cache)"
+            >
+              ${icon('moreHorizontal', 14)}
+            </button>
           </div>
         </div>
 
@@ -99,6 +108,10 @@ export function renderShell(isPanel: boolean): string {
               ${icon('x', 12)}
             </button>
           </div>
+
+          <select id="group-select" class="sort-select" title="Filter by group" hidden>
+            <option value="">All Groups</option>
+          </select>
 
           <select id="sort-select" class="sort-select" title="Sort accounts">
             <option value="quota">Highest Quota</option>
@@ -213,7 +226,68 @@ export function renderBanners(
     `);
   }
 
-  if (activeLow && bestCandidate && (getMinQuotaPercent(bestCandidate) ?? 0) > 20) {
+  if (state.idleDrainWarning) {
+    parts.push(`
+      <div class="banner banner-warn">
+        <div class="banner-body">
+          ${icon('alertTriangle', 14, 'banner-icon')}
+          <span>${escapeHtml(state.idleDrainWarning)}</span>
+        </div>
+        <button type="button" class="icon-btn subtle" data-action="dismissIdleDrain" title="Dismiss">
+          ${icon('x', 13)}
+        </button>
+      </div>
+    `);
+  }
+
+  if (state.workspaceBinding?.mismatch && state.workspaceBinding.boundEmail) {
+    const bound = escapeHtml(state.workspaceBinding.boundEmail);
+    const wsName = escapeHtml(state.workspaceBinding.workspaceName);
+    parts.push(`
+      <div class="banner banner-warn">
+        <div class="banner-body">
+          ${icon('pin', 14, 'banner-icon')}
+          <span>Workspace <strong>${wsName}</strong> is bound to <strong>${bound}</strong>.</span>
+        </div>
+        <button
+          type="button"
+          class="btn-primary compact"
+          data-action="switchAccount"
+          data-email="${bound}"
+          ${state.switchingEmail !== null ? 'disabled' : ''}
+        >
+          Switch
+        </button>
+      </div>
+    `);
+  }
+
+  if (state.pendingAutoSwitch) {
+    const offer = state.pendingAutoSwitch;
+    const targetName = escapeHtml(offer.toLabel || offer.toEmail);
+    parts.push(`
+      <div class="banner banner-recommend">
+        <div class="banner-body">
+          ${icon('sparkles', 14, 'banner-icon')}
+          <span>${escapeHtml(offer.reason)} Switch to <strong>${targetName}</strong> (${offer.minPercent}%)?</span>
+        </div>
+        <div class="banner-actions">
+          <button
+            type="button"
+            class="btn-primary compact"
+            data-action="acceptAutoSwitch"
+            data-email="${escapeHtml(offer.toEmail)}"
+            ${state.switchingEmail !== null ? 'disabled' : ''}
+          >
+            Switch
+          </button>
+          <button type="button" class="btn-secondary compact" data-action="snoozeAutoSwitch">
+            10m
+          </button>
+        </div>
+      </div>
+    `);
+  } else if (activeLow && bestCandidate && (getMinQuotaPercent(bestCandidate) ?? 0) > 20) {
     const label = escapeHtml(bestCandidate.label || bestCandidate.email);
     const minPct = getMinQuotaPercent(bestCandidate);
     parts.push(`
@@ -230,6 +304,25 @@ export function renderBanners(
           ${state.switchingEmail !== null ? 'disabled' : ''}
         >
           Switch
+        </button>
+      </div>
+    `);
+  }
+
+  if (state.rollbackAvailable) {
+    parts.push(`
+      <div class="banner banner-info">
+        <div class="banner-body">
+          ${icon('undo', 13, 'banner-icon')}
+          <span>Rollback ready: <strong>${escapeHtml(state.rollbackAvailable.email)}</strong></span>
+        </div>
+        <button
+          type="button"
+          class="btn-secondary compact"
+          data-action="restoreRollback"
+          ${state.switchingEmail !== null ? 'disabled' : ''}
+        >
+          Restore
         </button>
       </div>
     `);
@@ -264,6 +357,8 @@ function renderAccountCard(
   state: DashboardStatePayload,
   editingEmail: string | null,
   draftLabel: string,
+  editingGroupEmail: string | null,
+  draftGroup: string,
   nowMs: number,
 ): string {
   const emailAttr = escapeHtml(account.email);
@@ -299,11 +394,25 @@ function renderAccountCard(
     : `<span class="display-title" title="${emailAttr}">${escapeHtml(displayName)}</span>
        <button
          type="button"
+         class="icon-btn subtle edit-btn ${account.pinned ? 'is-pinned' : ''}"
+         data-action="togglePin"
+         data-email="${emailAttr}"
+         title="${account.pinned ? 'Unpin account' : 'Pin account'}"
+       >${icon('pin', 11)}</button>
+       <button
+         type="button"
          class="icon-btn subtle edit-btn"
          data-action="startRename"
          data-email="${emailAttr}"
          title="Edit nickname"
-       >${icon('pencil', 11)}</button>`;
+       >${icon('pencil', 11)}</button>
+       <button
+         type="button"
+         class="icon-btn subtle edit-btn"
+         data-action="startGroup"
+         data-email="${emailAttr}"
+         title="Set group"
+       >${icon('tag', 11)}</button>`;
 
   // Top-right primary status pill
   let headerStatusHtml = '';
@@ -313,8 +422,25 @@ function renderAccountCard(
     headerStatusHtml = renderHealthPill(health, nowMs);
   }
 
-  // Secondary metadata row (tier, credits, plus health pill when active)
+  // Secondary metadata row (group, tier, credits, plus health pill when active)
   const metaPills: string[] = [];
+  if (editingGroupEmail === account.email) {
+    metaPills.push(
+      `<form class="group-form" data-email="${emailAttr}">
+        <input
+          class="group-input"
+          type="text"
+          value="${escapeHtml(draftGroup)}"
+          placeholder="Group (e.g. Work)"
+          data-email="${emailAttr}"
+        />
+      </form>`,
+    );
+  } else if (account.group) {
+    metaPills.push(
+      `<button type="button" class="pill pill-group" data-action="startGroup" data-email="${emailAttr}" title="Edit group">${icon('tag', 10)} ${escapeHtml(account.group)}</button>`,
+    );
+  }
   if (account.quota?.tierName) {
     metaPills.push(`<span class="pill pill-tier">${escapeHtml(account.quota.tierName)}</span>`);
   }
@@ -372,6 +498,7 @@ function renderAccountCard(
             .map((bucket) => {
               const tone = getQuotaTone(bucket.remainingPercent);
               const resetLabel = formatResetCountdown(bucket.resetTime, nowMs);
+              const burnLabel = account.quota?.burnRates?.[bucket.key]?.label;
               const pct = Math.max(0, Math.min(100, bucket.remainingPercent));
               return `
                 <div class="quota-row">
@@ -389,6 +516,11 @@ function renderAccountCard(
                   <div class="progress-track">
                     <div class="progress-fill tone-${tone}" style="width: ${pct}%"></div>
                   </div>
+                  ${
+                    burnLabel && pct > 0
+                      ? `<div class="burn-rate-line" title="Estimated burn rate">${escapeHtml(burnLabel)}</div>`
+                      : ''
+                  }
                 </div>
               `;
             })
@@ -496,7 +628,13 @@ function renderAccountCard(
                   class="btn-primary switch-btn"
                   data-action="switchAccount"
                   data-email="${emailAttr}"
-                  title="Switch account & reload window (~1.5s)"
+                  title="${
+                    state.switchMode === 'inPlace'
+                      ? 'Switch account in-place (no window reload)'
+                      : state.switchMode === 'restartIde'
+                        ? 'Switch account & restart Antigravity IDE'
+                        : 'Switch account & reload window (~1.5s)'
+                  }"
                   ${anySwitching ? 'disabled' : ''}
                 >
                   ${icon('arrowRightLeft', 12)}
@@ -515,6 +653,8 @@ export function renderAccounts(
   state: DashboardStatePayload,
   editingEmail: string | null,
   draftLabel: string,
+  editingGroupEmail: string | null,
+  draftGroup: string,
   nowMs: number,
   hasSearchFilter: boolean,
 ): string {
@@ -542,6 +682,16 @@ export function renderAccounts(
   }
 
   return accounts
-    .map((acc) => renderAccountCard(acc, state, editingEmail, draftLabel, nowMs))
+    .map((acc) =>
+      renderAccountCard(
+        acc,
+        state,
+        editingEmail,
+        draftLabel,
+        editingGroupEmail,
+        draftGroup,
+        nowMs,
+      ),
+    )
     .join('');
 }
