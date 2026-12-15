@@ -97,6 +97,15 @@ export class AccountManagerWebviewProvider
       case 'captureCurrent':
         await this.manager.captureCurrentAccount();
         break;
+      case 'importChromeProfiles':
+        await this.manager.importFromChromeProfiles();
+        break;
+      case 'exportAccounts':
+        await this.manager.exportAccountsBackup();
+        break;
+      case 'importAccounts':
+        await this.manager.importAccountsBackup();
+        break;
       case 'refreshAll':
         await this.manager.refreshAllQuotas({ force: true });
         break;
@@ -119,6 +128,9 @@ export class AccountManagerWebviewProvider
       case 'switchAccount':
         await this.manager.switchAccount(msg.email, msg.restartIde);
         break;
+      case 'restoreRollback':
+        await this.manager.restoreRollbackSession();
+        break;
       case 'removeAccount': {
         const confirm = await vscode.window.showWarningMessage(
           `Remove ${msg.email} from Antigravity Account Manager?`,
@@ -132,6 +144,33 @@ export class AccountManagerWebviewProvider
       }
       case 'renameLabel':
         await this.manager.renameLabel(msg.email, msg.label);
+        break;
+      case 'setAccountGroup':
+        await this.manager.setAccountGroup(msg.email, msg.group);
+        break;
+      case 'togglePin':
+        await this.manager.togglePin(msg.email);
+        break;
+      case 'bindWorkspace':
+        await this.manager.bindWorkspaceAccount(msg.email);
+        break;
+      case 'acceptAutoSwitch':
+        await this.manager.acceptAutoSwitch(msg.email);
+        break;
+      case 'snoozeAutoSwitch':
+        this.manager.snoozeAutoSwitch();
+        break;
+      case 'dismissIdleDrain':
+        this.manager.dismissIdleDrain();
+        break;
+      case 'refreshCompanion':
+        await this.manager.refreshCompanionInfo();
+        break;
+      case 'cleanCache':
+        await this.manager.cleanIdeCache();
+        break;
+      case 'openMoreMenu':
+        await this.manager.showMoreActionsMenu();
         break;
       case 'reloadWindow':
         await vscode.commands.executeCommand('workbench.action.reloadWindow');

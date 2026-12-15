@@ -41,6 +41,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('antigravityAccountManager.reloadWindow', () =>
       vscode.commands.executeCommand('workbench.action.reloadWindow'),
     ),
+    vscode.commands.registerCommand('antigravityAccountManager.restoreRollback', () =>
+      manager.restoreRollbackSession(),
+    ),
+    vscode.commands.registerCommand('antigravityAccountManager.importChromeProfiles', () =>
+      manager.importFromChromeProfiles(),
+    ),
+    vscode.commands.registerCommand('antigravityAccountManager.bindWorkspaceAccount', () =>
+      manager.bindWorkspaceAccount(),
+    ),
+    vscode.commands.registerCommand('antigravityAccountManager.exportAccounts', () =>
+      manager.exportAccountsBackup(),
+    ),
+    vscode.commands.registerCommand('antigravityAccountManager.importAccounts', () =>
+      manager.importAccountsBackup(),
+    ),
+    vscode.commands.registerCommand('antigravityAccountManager.cleanIdeCache', () =>
+      manager.cleanIdeCache(),
+    ),
   );
 
   statusBar.update(manager.getStatePayload());

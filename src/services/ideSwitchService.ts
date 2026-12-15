@@ -162,6 +162,17 @@ async function run() {
   await new Promise(r => setTimeout(r, 1000));
   await waitForWalCheckpoint(dbPath, 3000);
 
+  const headerBuf = Buffer.alloc(16);
+  const fd = fs.openSync(dbPath, 'r');
+  try {
+    fs.readSync(fd, headerBuf, 0, 16, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (headerBuf.toString('utf8') !== 'SQLite format 3\\0') {
+    throw new Error('Target state.vscdb failed SQLite header validation.');
+  }
+
   const initSqlJs = require(sqlAsmPath);
   const SQL = await initSqlJs();
   const buffer = fs.readFileSync(dbPath);
@@ -179,6 +190,8 @@ async function run() {
     const out = db.export();
     const tmpPath = dbPath + '.tmp';
     fs.writeFileSync(tmpPath, Buffer.from(out));
+    try { if (fs.existsSync(dbPath + '-wal')) fs.unlinkSync(dbPath + '-wal'); } catch {}
+    try { if (fs.existsSync(dbPath + '-shm')) fs.unlinkSync(dbPath + '-shm'); } catch {}
     fs.renameSync(tmpPath, dbPath);
   } finally {
     db.close();

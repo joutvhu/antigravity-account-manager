@@ -53,9 +53,18 @@ public class AgyWinCredInterop {
 }
 `;
 
+export function resolvePowerShellPath(): string {
+  const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
+  const fullPath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  if (fs.existsSync(fullPath)) {
+    return fullPath;
+  }
+  return 'powershell.exe';
+}
+
 async function runPowerShell(script: string): Promise<string> {
   const { stdout } = await execFileAsync(
-    'powershell.exe',
+    resolvePowerShellPath(),
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
     { windowsHide: true, maxBuffer: 4 * 1024 * 1024, timeout: 10_000 },
   );

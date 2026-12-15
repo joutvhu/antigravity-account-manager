@@ -2,8 +2,17 @@ import * as vscode from 'vscode';
 import type {
   AccountHealthInfo,
   AccountQuotaSnapshot,
+  AutoSwitchBucket,
+  AutoSwitchMode,
+  CacheSummaryInfo,
+  ContextWindowInfo,
   DashboardStatePayload,
   ManagedAccountPublic,
+  PendingAutoSwitchOffer,
+  QuotaBucketKey,
+  RollbackInfo,
+  SwitchMode,
+  WorkspaceBindingState,
 } from '../shared/types';
 import {
   compareAccountsByQuota,
@@ -25,6 +34,7 @@ import {
   getActiveAuthState,
   getActiveOAuthTokenInfo,
   getActiveUserStatusBase64,
+  getLsClientMachineInfos,
   isUnifiedStateSyncAvailable,
   pushActiveAuthStateSignedIn,
   pushActiveUserStatus,
@@ -33,15 +43,35 @@ import {
   subscribeOAuthChanges,
 } from './antigravityApi';
 import { AccountStore, normalizeEmail } from './accountStore';
+import { parseAccountsBackup, serializeAccountsBackup } from './backupService';
+import {
+  type BurnRateSampleStore,
+  detectResetCompletions,
+  evaluateIdleDrain,
+  recordSamplesAndComputeBurnRates,
+} from './burnRateService';
+import { CacheCleanerService } from './cacheCleanerService';
+import {
+  closeChromeOAuthWindow,
+  discoverChromeProfiles,
+  launchChromeProfileApp,
+} from './chromeImportService';
 import {
   fetchAccountQuota,
   fetchActiveLocalQuotaBuckets,
   fetchActiveLsUserStatus,
 } from './cloudCodeQuotaService';
+import { ContextMonitorService } from './contextMonitorService';
 import {
   getIdeProductInfo,
   performIdeAccountSwitchAndRelaunch,
 } from './ideSwitchService';
+import {
+  canPerformInPlaceSwitch,
+  performInPlaceAccountSwitch,
+  restoreSavedRollbackSession,
+} from './inPlaceSwitchService';
+import { acquireCrossWindowLease } from './leaseService';
 import {
   ensureFreshToken,
   fetchUserProfile,
@@ -53,8 +83,20 @@ import {
   writeOsAntigravityCredential,
 } from './osCredentialService';
 import { ProtobufUtils } from './protobufUtils';
+import {
+  clearWorkspaceBindingsForEmail,
+  getActiveWorkspaceFolder,
+  getAllWorkspaceBindings,
+  getBoundEmailForWorkspace,
+  setActiveWorkspaceBinding,
+} from './workspaceBindingService';
 
 const REFRESH_BATCH_SIZE = 4;
+const BURN_RATE_SAMPLES_KEY = 'antigravityAccountManager.burnRateSamples.v1';
+const AUTO_SWITCH_COOLDOWN_MS = 60_000;
+const AUTO_SWITCH_SNOOZE_MS = 10 * 60_000;
+const RENEW_INTERVAL_MS = 30_000;
+const COMPANION_INTERVAL_MS = 20_000;
 export class AccountManager implements vscode.Disposable {
   private readonly onDidChangeEmitter = new vscode.EventEmitter<DashboardStatePayload>();
   public readonly onDidChange = this.onDidChangeEmitter.event;
@@ -69,13 +111,33 @@ export class AccountManager implements vscode.Disposable {
   private switchingEmail: string | null = null;
   private lastError: string | null = null;
   private lastNotice: { text: string; showReloadAction?: boolean } | null = null;
+  private idleDrainWarning: string | null = null;
+  private pendingAutoSwitch: PendingAutoSwitchOffer | null = null;
+  private rollbackAvailable: RollbackInfo | null = null;
+  private workspaceBinding: WorkspaceBindingState | null = null;
+  private contextInfo: ContextWindowInfo | null = null;
+  private cacheSummary: CacheSummaryInfo | null = null;
   private suppressCaptureUntil = 0;
+
+  private lastUserActivityAt = Date.now();
+  private isWindowFocused = vscode.window.state.focused;
+  private autoSwitchCooldownUntil = 0;
+  private autoSwitchSnoozedUntil = 0;
+  private isPromptingAutoSwitch = false;
+  private readonly resetCheckedWindows = new Map<string, string>();
+  private readonly contextMonitor = new ContextMonitorService();
+  private readonly cacheCleaner = new CacheCleanerService();
 
   private oauthSub: vscode.Disposable | undefined;
   private lsSub: vscode.Disposable | undefined;
   private autoRefreshTimer: NodeJS.Timeout | undefined;
+  private renewTimer: NodeJS.Timeout | undefined;
+  private companionTimer: NodeJS.Timeout | undefined;
   private startupRetryTimer: NodeJS.Timeout | undefined;
   private configSub: vscode.Disposable | undefined;
+  private windowFocusSub: vscode.Disposable | undefined;
+  private docChangeSub: vscode.Disposable | undefined;
+  private workspaceFoldersSub: vscode.Disposable | undefined;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -85,6 +147,8 @@ export class AccountManager implements vscode.Disposable {
   }
 
   public async initialize(): Promise<void> {
+    await this.refreshRollbackState();
+    this.refreshWorkspaceBindingState();
     this.emitState();
 
     this.oauthSub = await subscribeOAuthChanges(() => {
@@ -92,22 +156,55 @@ export class AccountManager implements vscode.Disposable {
     });
 
     this.lsSub = await subscribeLsMachineInfoChanges(() => {
+      this.contextMonitor.clearCache();
       void this.syncActiveAccountFromIde(true);
+      void this.refreshContextInfo();
     });
 
     this.configSub = vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('antigravityAccountManager.autoRefreshMinutes')) {
         this.restartAutoRefreshTimer();
       }
+      if (
+        e.affectsConfiguration('antigravityAccountManager.switchMode') ||
+        e.affectsConfiguration('antigravityAccountManager.showContextInStatusBar')
+      ) {
+        this.emitState();
+      }
+      if (e.affectsConfiguration('antigravityAccountManager.cacheKeepCount')) {
+        void this.refreshCacheSummary();
+      }
+    });
+
+    this.windowFocusSub = vscode.window.onDidChangeWindowState((state) => {
+      this.isWindowFocused = state.focused;
+      if (state.focused) {
+        this.lastUserActivityAt = Date.now();
+        void this.refreshContextInfo();
+      }
+    });
+
+    this.docChangeSub = vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.document.uri.scheme !== 'output') {
+        this.lastUserActivityAt = Date.now();
+      }
+    });
+
+    this.workspaceFoldersSub = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      this.refreshWorkspaceBindingState();
+      this.emitState();
     });
 
     this.restartAutoRefreshTimer();
+    this.startBackgroundTimers();
 
     await this.syncActiveAccountFromIde(true);
     void this.refreshAllQuotas({ force: false, silent: true });
+    void this.refreshCompanionInfo();
 
     this.startupRetryTimer = setTimeout(() => {
       void this.syncActiveAccountFromIde(true);
+      void this.refreshCompanionInfo();
     }, 4000);
   }
 
@@ -116,6 +213,14 @@ export class AccountManager implements vscode.Disposable {
       clearInterval(this.autoRefreshTimer);
       this.autoRefreshTimer = undefined;
     }
+    if (this.renewTimer) {
+      clearInterval(this.renewTimer);
+      this.renewTimer = undefined;
+    }
+    if (this.companionTimer) {
+      clearInterval(this.companionTimer);
+      this.companionTimer = undefined;
+    }
     if (this.startupRetryTimer) {
       clearTimeout(this.startupRetryTimer);
       this.startupRetryTimer = undefined;
@@ -123,7 +228,16 @@ export class AccountManager implements vscode.Disposable {
     this.oauthSub?.dispose();
     this.lsSub?.dispose();
     this.configSub?.dispose();
+    this.windowFocusSub?.dispose();
+    this.docChangeSub?.dispose();
+    this.workspaceFoldersSub?.dispose();
     this.onDidChangeEmitter.dispose();
+  }
+
+  private getSwitchMode(): SwitchMode {
+    return vscode.workspace
+      .getConfiguration('antigravityAccountManager')
+      .get<SwitchMode>('switchMode', 'reloadWindow');
   }
 
   public getStatePayload(): DashboardStatePayload {
@@ -131,6 +245,7 @@ export class AccountManager implements vscode.Disposable {
       accounts: this.store.listAccounts(),
       activeEmail: this.activeEmail,
       ideSupported: isUnifiedStateSyncAvailable(),
+      switchMode: this.getSwitchMode(),
       isRefreshingAll: this.isRefreshingAll,
       refreshingEmails: Array.from(this.refreshingEmails),
       isCheckingAllHealth: this.isCheckingAllHealth,
@@ -138,6 +253,12 @@ export class AccountManager implements vscode.Disposable {
       switchingEmail: this.switchingEmail,
       lastError: this.lastError,
       lastNotice: this.lastNotice,
+      idleDrainWarning: this.idleDrainWarning,
+      workspaceBinding: this.workspaceBinding,
+      pendingAutoSwitch: this.pendingAutoSwitch,
+      rollbackAvailable: this.rollbackAvailable,
+      contextInfo: this.contextInfo,
+      cacheSummary: this.cacheSummary,
     };
   }
 
@@ -163,8 +284,75 @@ export class AccountManager implements vscode.Disposable {
     if (minutes > 0) {
       const intervalMs = Math.max(1, minutes) * 60 * 1000;
       this.autoRefreshTimer = setInterval(() => {
-        void this.refreshAllQuotas({ force: false, silent: true });
+        void this.runLeasedBackgroundRefresh();
       }, intervalMs);
+    }
+  }
+
+  private startBackgroundTimers(): void {
+    this.renewTimer = setInterval(() => {
+      void this.checkRenewDueAccounts();
+    }, RENEW_INTERVAL_MS);
+
+    this.companionTimer = setInterval(() => {
+      if (this.isWindowFocused) {
+        void this.refreshContextInfo();
+      }
+    }, COMPANION_INTERVAL_MS);
+  }
+
+  private async runLeasedBackgroundRefresh(): Promise<void> {
+    if (!this.isWindowFocused) {
+      return;
+    }
+    const release = await acquireCrossWindowLease();
+    if (!release) {
+      return;
+    }
+    try {
+      await this.refreshAllQuotas({ force: false, silent: true });
+    } finally {
+      release();
+    }
+  }
+
+  private async checkRenewDueAccounts(): Promise<void> {
+    if (!this.isWindowFocused || this.isRefreshingAll || this.switchingEmail) {
+      return;
+    }
+    const now = Date.now();
+    const dueAccounts = this.store.listAccounts().filter((acc) => {
+      const buckets = acc.quota?.buckets ?? [];
+      if (buckets.length === 0) return false;
+      const fetchedAt = acc.quota?.fetchedAt ?? 0;
+      return buckets.some((b) => {
+        if (b.remainingPercent > 0 || !b.resetTime) return false;
+        const resetMs = Date.parse(b.resetTime);
+        if (!Number.isFinite(resetMs) || resetMs > now) return false;
+        const prevWindow = this.resetCheckedWindows.get(`${acc.email}:${b.key}`);
+        return fetchedAt < resetMs && prevWindow !== b.resetTime;
+      });
+    });
+
+    if (dueAccounts.length === 0) {
+      return;
+    }
+
+    const release = await acquireCrossWindowLease();
+    if (!release) {
+      return;
+    }
+    try {
+      for (const acc of dueAccounts) {
+        for (const b of acc.quota?.buckets ?? []) {
+          if (b.remainingPercent === 0 && b.resetTime && Date.parse(b.resetTime) <= now) {
+            this.resetCheckedWindows.set(`${acc.email}:${b.key}`, b.resetTime);
+          }
+        }
+        await this.refreshAccountQuota(acc.email, { force: true, silent: true });
+      }
+    } finally {
+      release();
     }
   }
 
@@ -243,6 +431,7 @@ export class AccountManager implements vscode.Disposable {
 
     this.activeEmail = detectedEmail;
     await this.store.setActiveEmail(this.activeEmail);
+    this.refreshWorkspaceBindingState();
     this.emitState();
     return this.activeEmail;
   }
@@ -393,6 +582,7 @@ export class AccountManager implements vscode.Disposable {
           availableCredits: snapshot.availableCredits ?? existing.availableCredits,
           projectId: snapshot.projectId ?? existing.projectId,
           buckets: existing.buckets,
+          burnRates: existing.burnRates,
           fetchedAt: existing.fetchedAt,
           error: silent ? undefined : (snapshot.error ?? 'Failed to refresh quota; showing cached values.'),
         };
@@ -401,8 +591,73 @@ export class AccountManager implements vscode.Disposable {
         return preserved;
       }
 
+      if (snapshot.buckets.length > 0) {
+        const sampleStore =
+          this.context.globalState.get<BurnRateSampleStore>(BURN_RATE_SAMPLES_KEY) ?? {};
+        const { nextStore, burnRates } = recordSamplesAndComputeBurnRates(
+          sampleStore,
+          key,
+          snapshot.buckets,
+        );
+        await this.context.globalState.update(BURN_RATE_SAMPLES_KEY, nextStore);
+        if (Object.keys(burnRates).length > 0) {
+          snapshot.burnRates = burnRates;
+        }
+      }
+
       await this.store.updateQuota(key, snapshot);
       this.emitState();
+
+      // Detect reset completion notifications
+      const notifyReset = vscode.workspace
+        .getConfiguration('antigravityAccountManager')
+        .get<boolean>('notifyOnQuotaReset', true);
+      if (notifyReset) {
+        const recovered = detectResetCompletions(existing, snapshot);
+        if (recovered.length > 0) {
+          const acc = this.store.getAccount(key);
+          const displayName = acc?.label || key;
+          const bucketNames = recovered.map((b) => b.label).join(', ');
+          if (key !== this.activeEmail) {
+            void vscode.window
+              .showInformationMessage(
+                `Quota reset for ${displayName}: ${bucketNames} replenished.`,
+                'Switch Account',
+              )
+              .then((choice) => {
+                if (choice === 'Switch Account') {
+                  void this.switchAccount(key);
+                }
+              });
+          } else {
+            void vscode.window.showInformationMessage(
+              `Quota reset for ${displayName}: ${bucketNames} replenished.`,
+            );
+          }
+        }
+      }
+
+      // Evaluate Idle Drain & Auto-Switch for the active account
+      if (key === this.activeEmail) {
+        const enableIdleDrain = vscode.workspace
+          .getConfiguration('antigravityAccountManager')
+          .get<boolean>('enableIdleDrainWarning', true);
+        if (enableIdleDrain) {
+          const drainMsg = evaluateIdleDrain({
+            email: key,
+            previous: existing,
+            current: snapshot,
+            lastUserActivityAt: this.lastUserActivityAt,
+            isWindowFocused: this.isWindowFocused,
+          });
+          if (drainMsg) {
+            this.idleDrainWarning = drainMsg;
+            this.emitState();
+          }
+        }
+        void this.evaluateAutoSwitch();
+      }
+
       return snapshot;
     } catch (err) {
       if (existing && existing.buckets.length > 0 && silent && !(err instanceof OAuthPermanentError)) {
@@ -520,9 +775,7 @@ export class AccountManager implements vscode.Disposable {
       await this.store.saveToken(key, freshToken);
       await this.store.markUsed(key);
 
-      const switchMode = vscode.workspace
-        .getConfiguration('antigravityAccountManager')
-        .get<'reloadWindow' | 'restartIde'>('switchMode', 'reloadWindow');
+      const switchMode = this.getSwitchMode();
       const authState = await getActiveAuthState();
       const product = getIdeProductInfo();
 
@@ -557,6 +810,39 @@ export class AccountManager implements vscode.Disposable {
           picture: targetAccount?.picture,
           tokenInfo: freshToken,
         });
+        this.pendingAutoSwitch = null;
+        return true;
+      }
+
+      if (!forceRestartIde && switchMode === 'inPlace' && (await canPerformInPlaceSwitch())) {
+        this.suppressCaptureUntil = Date.now() + 10_000;
+        const inPlaceResult = await performInPlaceAccountSwitch({
+          target: {
+            email: key,
+            name: targetAccount?.name,
+            picture: targetAccount?.picture,
+            tokenInfo: freshToken,
+          },
+          saveRollback: (record) => this.store.saveRollback(record),
+        });
+        await this.refreshRollbackState();
+
+        if (inPlaceResult.rolledBack) {
+          this.lastError = inPlaceResult.error ?? 'In-place switch failed; previous session restored.';
+          await this.syncActiveAccountFromIde(false);
+          return false;
+        }
+
+        this.activeEmail = key;
+        await this.store.setActiveEmail(key);
+        this.pendingAutoSwitch = null;
+        this.idleDrainWarning = null;
+        this.refreshWorkspaceBindingState();
+        this.contextMonitor.clearCache();
+        this.lastNotice = { text: `Switched in-place to ${key} (no window reload).` };
+        this.emitState();
+        void this.refreshAccountQuota(key, { force: true, silent: true });
+        void this.refreshContextInfo();
         return true;
       }
 
@@ -583,6 +869,7 @@ export class AccountManager implements vscode.Disposable {
       }
 
       // 3. Reload current window (~1.5s) to restart `agy.exe --hub` with new `gemini:antigravity`
+      this.pendingAutoSwitch = null;
       this.switchingEmail = null;
       this.emitState();
       await vscode.commands.executeCommand('workbench.action.reloadWindow');
@@ -611,12 +898,553 @@ export class AccountManager implements vscode.Disposable {
   public async removeAccount(email: string): Promise<void> {
     const key = normalizeEmail(email);
     await this.store.removeAccount(key);
+    await clearWorkspaceBindingsForEmail(this.context, key);
+    this.refreshWorkspaceBindingState();
     this.emitState();
   }
 
   public async renameLabel(email: string, label: string): Promise<void> {
     await this.store.updateLabel(email, label);
     this.emitState();
+  }
+
+  public async setAccountGroup(email: string, group: string): Promise<void> {
+    await this.store.updateGroup(email, group);
+    this.emitState();
+  }
+
+  public async togglePin(email: string): Promise<void> {
+    await this.store.togglePin(email);
+    this.emitState();
+  }
+
+  private async refreshRollbackState(): Promise<void> {
+    const rb = await this.store.getRollback();
+    this.rollbackAvailable = rb ? { email: rb.email, capturedAt: rb.capturedAt } : null;
+  }
+
+  public async restoreRollbackSession(): Promise<boolean> {
+    if (this.switchingEmail) {
+      return false;
+    }
+    const rollback = await this.store.getRollback();
+    if (!rollback) {
+      this.lastError = 'No previous session snapshot available to restore.';
+      this.emitState();
+      return false;
+    }
+
+    this.switchingEmail = rollback.email;
+    this.lastError = null;
+    this.lastNotice = null;
+    this.emitState();
+
+    try {
+      this.suppressCaptureUntil = Date.now() + 10_000;
+      if (await canPerformInPlaceSwitch()) {
+        await restoreSavedRollbackSession(rollback);
+        this.activeEmail = rollback.email;
+        await this.store.setActiveEmail(rollback.email);
+        await this.store.clearRollback();
+        await this.refreshRollbackState();
+        this.refreshWorkspaceBindingState();
+        this.lastNotice = { text: `Restored previous session (${rollback.email}).` };
+        this.emitState();
+        return true;
+      }
+
+      const osCredOk = await writeOsAntigravityCredential(rollback.email, rollback.tokenInfo);
+      if (!osCredOk) {
+        throw new Error('Failed to restore OS credential store.');
+      }
+      await setActiveOAuthTokenInfo(rollback.tokenInfo).catch(() => false);
+      await pushActiveAuthStateSignedIn(Boolean(rollback.tokenInfo.isGcpTos)).catch(() => undefined);
+      await pushActiveUserStatus(rollback.email).catch(() => undefined);
+      await this.store.clearRollback();
+      await this.refreshRollbackState();
+      this.switchingEmail = null;
+      this.emitState();
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emitState();
+      return false;
+    } finally {
+      this.switchingEmail = null;
+      this.emitState();
+    }
+  }
+
+  private refreshWorkspaceBindingState(): void {
+    const folder = getActiveWorkspaceFolder();
+    if (!folder) {
+      this.workspaceBinding = null;
+      return;
+    }
+    const bindings = getAllWorkspaceBindings(this.context);
+    const boundEmail = getBoundEmailForWorkspace(bindings, folder.path);
+    const mismatch = Boolean(
+      boundEmail && this.activeEmail && normalizeEmail(boundEmail) !== normalizeEmail(this.activeEmail),
+    );
+    this.workspaceBinding = {
+      workspacePath: folder.path,
+      workspaceName: folder.name,
+      boundEmail,
+      mismatch,
+    };
+  }
+
+  public async bindWorkspaceAccount(email?: string): Promise<void> {
+    const folder = getActiveWorkspaceFolder();
+    if (!folder) {
+      this.lastError = 'Open a workspace folder first to bind an account.';
+      this.emitState();
+      return;
+    }
+
+    let targetEmail = email;
+    if (targetEmail === undefined) {
+      const accounts = this.store.listAccounts();
+      const currentBound = this.workspaceBinding?.boundEmail;
+      const items: Array<vscode.QuickPickItem & { email?: string }> = [
+        ...(currentBound
+          ? [{ label: '$(circle-slash) Unbind Workspace Account', description: `Currently bound to ${currentBound}`, email: '' }]
+          : []),
+        ...accounts.map((acc) => ({
+          label: acc.label ? `${acc.label} (${acc.email})` : acc.email,
+          description: acc.email === currentBound ? 'Currently bound' : acc.email === this.activeEmail ? 'Active' : '',
+          email: acc.email,
+        })),
+      ];
+      if (items.length === 0) {
+        this.lastError = 'No saved accounts available to bind.';
+        this.emitState();
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `Select preferred account for workspace "${folder.name}"`,
+      });
+      if (!picked) {
+        return;
+      }
+      targetEmail = picked.email;
+    }
+
+    const updated = await setActiveWorkspaceBinding(this.context, targetEmail);
+    this.refreshWorkspaceBindingState();
+    this.lastNotice = {
+      text: updated?.boundEmail
+        ? `Workspace "${folder.name}" bound to ${updated.boundEmail}.`
+        : `Cleared account binding for workspace "${folder.name}".`,
+    };
+    this.emitState();
+  }
+
+  public async exportAccountsBackup(): Promise<void> {
+    const accounts = this.store.listAccounts();
+    if (accounts.length === 0) {
+      this.lastNotice = { text: 'No saved accounts to export.' };
+      this.emitState();
+      return;
+    }
+    const defaultName = `antigravity-accounts-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    const dest = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(defaultName),
+      filters: { 'JSON Files': ['json'] },
+      saveLabel: 'Export Accounts',
+      title: 'Export Antigravity Accounts Metadata',
+    });
+    if (!dest) {
+      return;
+    }
+    const content = Buffer.from(serializeAccountsBackup(accounts), 'utf-8');
+    await vscode.workspace.fs.writeFile(dest, content);
+    this.lastNotice = {
+      text: `Exported ${accounts.length} account(s) to ${dest.fsPath}.`,
+    };
+    this.emitState();
+  }
+
+  public async importAccountsBackup(): Promise<void> {
+    const selected = await vscode.window.showOpenDialog({
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: false,
+      filters: { 'JSON Files': ['json'] },
+      openLabel: 'Import Accounts',
+      title: 'Import Antigravity Accounts Backup',
+    });
+    if (!selected || selected.length === 0) {
+      return;
+    }
+    try {
+      const raw = await vscode.workspace.fs.readFile(selected[0]);
+      const entries = parseAccountsBackup(Buffer.from(raw).toString('utf-8'));
+      const res = await this.store.importAccountMetadata(entries);
+      this.lastNotice = {
+        text: `Imported backup: ${res.added} added, ${res.updated} updated. Sign in or refresh accounts needing credentials.`,
+      };
+      this.emitState();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emitState();
+    }
+  }
+
+  public async importFromChromeProfiles(): Promise<void> {
+    const discovery = discoverChromeProfiles();
+    if (!discovery.executable) {
+      this.lastError = 'Google Chrome executable was not found on this machine.';
+      this.emitState();
+      return;
+    }
+    if (discovery.accounts.length === 0) {
+      this.lastError = 'No signed-in Google accounts found in local Chrome profiles.';
+      this.emitState();
+      return;
+    }
+
+    const existingSet = new Set(this.store.listAccounts().map((a) => a.email));
+    const items = discovery.accounts.map((acc) => ({
+      label: acc.email,
+      description: `Profile: ${acc.profileName}`,
+      detail: existingSet.has(acc.email) ? 'Already saved (will refresh credentials)' : 'New account',
+      picked: !existingSet.has(acc.email),
+      account: acc,
+    }));
+
+    const selected = await vscode.window.showQuickPick(items, {
+      canPickMany: true,
+      placeHolder: 'Select Chrome profile Google accounts to import',
+      matchOnDescription: true,
+    });
+    if (!selected || selected.length === 0) {
+      return;
+    }
+
+    let imported = 0;
+    let failed = 0;
+
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'Antigravity Account Manager: Chrome Profile Import',
+        cancellable: true,
+      },
+      async (progress, token) => {
+        for (let i = 0; i < selected.length; i++) {
+          if (token.isCancellationRequested) {
+            break;
+          }
+          const target = selected[i].account;
+          progress.report({
+            message: `(${i + 1}/${selected.length}) Waiting for ${target.email}...`,
+          });
+
+          try {
+            const result = await loginWithGoogleOAuth(false, token, {
+              loginHint: target.email,
+              selectAccount: false,
+              timeoutMs: 45_000,
+              closeWindow: true,
+              openUrl: (url) =>
+                launchChromeProfileApp(discovery.executable!, target.directory, url),
+              onCloseWindow: (title) => closeChromeOAuthWindow(title),
+            });
+
+            const saved = await this.store.upsertAccount(result.profile, result.tokenInfo, false);
+            await this.refreshAccountQuota(saved.email, { force: true, silent: true });
+            if (this.shouldCheckHealthOnAdd()) {
+              void this.checkAccountHealth(saved.email);
+            }
+            imported++;
+          } catch {
+            failed++;
+          }
+        }
+      },
+    );
+
+    this.lastNotice = {
+      text: `Chrome import finished: ${imported} connected${failed > 0 ? `, ${failed} skipped/failed` : ''}.`,
+    };
+    this.emitState();
+  }
+
+  private getBucketPercentForAutoSwitch(
+    account: ManagedAccountPublic,
+    bucketPref: AutoSwitchBucket,
+  ): number | null {
+    const buckets = account.quota?.buckets ?? [];
+    if (buckets.length === 0) {
+      return null;
+    }
+    if (bucketPref === 'any') {
+      const summary = getQuotaSummary(account);
+      return summary.minPercent;
+    }
+    const found = buckets.find((b) => b.key === bucketPref);
+    return found ? found.remainingPercent : getQuotaSummary(account).minPercent;
+  }
+
+  private async evaluateAutoSwitch(): Promise<void> {
+    if (this.switchingEmail || !this.activeEmail || this.isPromptingAutoSwitch) {
+      return;
+    }
+    const cfg = vscode.workspace.getConfiguration('antigravityAccountManager');
+    const mode = cfg.get<AutoSwitchMode>('autoSwitchMode', 'prompt');
+    if (mode === 'off') {
+      if (this.pendingAutoSwitch) {
+        this.pendingAutoSwitch = null;
+        this.emitState();
+      }
+      return;
+    }
+
+    const threshold = Math.max(0, Math.min(50, cfg.get<number>('autoSwitchThreshold', 5)));
+    const bucketPref = cfg.get<AutoSwitchBucket>('autoSwitchBucket', 'any');
+    const active = this.store.getAccount(this.activeEmail);
+    if (!active) {
+      return;
+    }
+
+    const activePct = this.getBucketPercentForAutoSwitch(active, bucketPref);
+    if (activePct === null || activePct > threshold) {
+      if (this.pendingAutoSwitch) {
+        this.pendingAutoSwitch = null;
+        this.emitState();
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (now < this.autoSwitchCooldownUntil || now < this.autoSwitchSnoozedUntil) {
+      return;
+    }
+
+    const candidates = this.store
+      .listAccounts()
+      .filter(
+        (a) =>
+          a.email !== this.activeEmail &&
+          !a.quota?.reauthRequired &&
+          (!a.health || a.health.healthy) &&
+          (this.getBucketPercentForAutoSwitch(a, bucketPref) ?? -1) > threshold,
+      )
+      .sort((a, b) => {
+        const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+        if (pinDiff !== 0) return pinDiff;
+        return compareAccountsByQuota(a, b);
+      });
+
+    const best = candidates[0];
+    if (!best) {
+      return;
+    }
+
+    // Re-verify candidate if stale before switching or prompting
+    if (!isQuotaCacheValid(best.quota, this.getQuotaCacheTtlMs(), now)) {
+      await this.refreshAccountQuota(best.email, { force: true, silent: true });
+    }
+    const verifiedCandidate = this.store.getAccount(best.email);
+    const candidatePct = verifiedCandidate
+      ? this.getBucketPercentForAutoSwitch(verifiedCandidate, bucketPref)
+      : null;
+    if (!verifiedCandidate || candidatePct === null || candidatePct <= threshold) {
+      return;
+    }
+
+    if (mode === 'auto') {
+      this.autoSwitchCooldownUntil = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+      await this.switchAccount(verifiedCandidate.email);
+      return;
+    }
+
+    this.pendingAutoSwitch = {
+      fromEmail: active.email,
+      toEmail: verifiedCandidate.email,
+      toLabel: verifiedCandidate.label,
+      minPercent: candidatePct,
+      reason: `${active.label || active.email} is at ${activePct}% quota.`,
+    };
+    this.emitState();
+
+    if (!this.isWindowFocused) {
+      return;
+    }
+    const release = await acquireCrossWindowLease();
+    if (!release) {
+      return;
+    }
+
+    this.isPromptingAutoSwitch = true;
+    try {
+      const targetName = verifiedCandidate.label || verifiedCandidate.email;
+      const choice = await vscode.window.showWarningMessage(
+        `${active.label || active.email} quota is low (${activePct}%). Switch to ${targetName} (${candidatePct}%)?`,
+        'Switch Now',
+        'Later (10m)',
+        'Disable Prompt',
+      );
+      if (choice === 'Switch Now') {
+        await this.acceptAutoSwitch(verifiedCandidate.email);
+      } else if (choice === 'Later (10m)') {
+        this.snoozeAutoSwitch();
+      } else if (choice === 'Disable Prompt') {
+        this.pendingAutoSwitch = null;
+        await cfg.update('autoSwitchMode', 'off', vscode.ConfigurationTarget.Global);
+        this.emitState();
+      }
+    } finally {
+      this.isPromptingAutoSwitch = false;
+      release();
+    }
+  }
+
+  public async acceptAutoSwitch(email: string): Promise<void> {
+    this.autoSwitchCooldownUntil = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+    this.pendingAutoSwitch = null;
+    this.emitState();
+    await this.switchAccount(email);
+  }
+
+  public snoozeAutoSwitch(): void {
+    this.autoSwitchSnoozedUntil = Date.now() + AUTO_SWITCH_SNOOZE_MS;
+    this.pendingAutoSwitch = null;
+    this.emitState();
+  }
+
+  public dismissIdleDrain(): void {
+    this.idleDrainWarning = null;
+    this.emitState();
+  }
+
+  public async refreshContextInfo(): Promise<void> {
+    const machines = await getLsClientMachineInfos();
+    const info = await this.contextMonitor.fetchContext(machines);
+    this.contextInfo = info;
+    this.emitState();
+  }
+
+  public async refreshCacheSummary(): Promise<void> {
+    const keepCount = vscode.workspace
+      .getConfiguration('antigravityAccountManager')
+      .get<number>('cacheKeepCount', 5);
+    this.cacheSummary = await this.cacheCleaner.getSummary(keepCount);
+    this.emitState();
+  }
+
+  public async refreshCompanionInfo(): Promise<void> {
+    await Promise.all([this.refreshContextInfo(), this.refreshCacheSummary()]);
+  }
+
+  public async cleanIdeCache(): Promise<void> {
+    const keepCount = vscode.workspace
+      .getConfiguration('antigravityAccountManager')
+      .get<number>('cacheKeepCount', 5);
+    const plan = await this.cacheCleaner.getCleanPlan(keepCount);
+    if (plan.tasks.length === 0 && plan.orphanConversations.length === 0) {
+      this.lastNotice = { text: `IDE cache is already clean (keeping ${keepCount} newest tasks).` };
+      await this.refreshCacheSummary();
+      return;
+    }
+
+    const mb = (plan.totalBytes / (1024 * 1024)).toFixed(1);
+    const confirm = await vscode.window.showWarningMessage(
+      `Clean ${plan.tasks.length} old brain task(s) and ${plan.orphanConversations.length} orphan conversation file(s) (~${mb} MB), keeping the ${keepCount} most recent tasks?`,
+      { modal: true },
+      'Clean Cache',
+    );
+    if (confirm !== 'Clean Cache') {
+      return;
+    }
+
+    const res = await this.cacheCleaner.executeCleanPlan(plan);
+    const freedMb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+    this.lastNotice = {
+      text: `Cache cleaned: removed ${res.deletedTasks} task(s) & ${res.deletedFiles} file(s) (${freedMb} MB freed${res.failedCount > 0 ? `, ${res.failedCount} skipped` : ''}).`,
+    };
+    await this.refreshCacheSummary();
+  }
+
+  public async showMoreActionsMenu(): Promise<void> {
+    await this.refreshCacheSummary();
+    const cache = this.cacheSummary;
+    const cacheDesc = cache
+      ? `${(cache.totalBytes / (1024 * 1024)).toFixed(1)} MB total · ${cache.cleanableTaskCount} cleanable`
+      : 'Free space from old brain tasks';
+    const wsDesc = this.workspaceBinding?.boundEmail
+      ? `Bound to ${this.workspaceBinding.boundEmail}`
+      : this.workspaceBinding
+        ? `Workspace: ${this.workspaceBinding.workspaceName}`
+        : 'Open a folder to bind an account';
+
+    type MenuId = 'chrome' | 'bind' | 'export' | 'import' | 'cache' | 'rollback';
+    const items: Array<vscode.QuickPickItem & { id: MenuId }> = [
+      {
+        id: 'chrome',
+        label: '$(globe) Import from Chrome Profiles...',
+        description: 'Batch sign in using local Chrome Google accounts',
+      },
+      {
+        id: 'bind',
+        label: '$(pinned) Bind Account to Workspace...',
+        description: wsDesc,
+      },
+      {
+        id: 'export',
+        label: '$(export) Export Accounts Backup (JSON)',
+        description: 'Save account metadata, nicknames & groups',
+      },
+      {
+        id: 'import',
+        label: '$(cloud-upload) Import Accounts Backup (JSON)',
+        description: 'Restore metadata from a backup file',
+      },
+      {
+        id: 'cache',
+        label: '$(trash) Clean IDE Cache...',
+        description: cacheDesc,
+      },
+      ...(this.rollbackAvailable
+        ? [
+            {
+              id: 'rollback' as const,
+              label: '$(discard) Restore Previous Session',
+              description: `Rollback to ${this.rollbackAvailable.email}`,
+            },
+          ]
+        : []),
+    ];
+
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Antigravity Account Manager — More Actions',
+    });
+    if (!picked) {
+      return;
+    }
+
+    switch (picked.id) {
+      case 'chrome':
+        await this.importFromChromeProfiles();
+        break;
+      case 'bind':
+        await this.bindWorkspaceAccount();
+        break;
+      case 'export':
+        await this.exportAccountsBackup();
+        break;
+      case 'import':
+        await this.importAccountsBackup();
+        break;
+      case 'cache':
+        await this.cleanIdeCache();
+        break;
+      case 'rollback':
+        await this.restoreRollbackSession();
+        break;
+    }
   }
 
   private shouldCheckHealthOnAdd(): boolean {

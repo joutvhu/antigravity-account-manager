@@ -87,6 +87,21 @@ export async function clearActiveUserStatus(): Promise<void> {
   }
 }
 
+export async function pushActiveUserStatusRaw(encodedBase64: string): Promise<void> {
+  const api = getSyncApi();
+  if (!api?.pushUpdate) {
+    await clearActiveUserStatus();
+    return;
+  }
+  await api.pushUpdate({
+    topicName: 'uss-userStatus',
+    appliedUpdate: {
+      key: 'userStatusSentinelKey',
+      newRow: { value: encodedBase64, eTag: 0 },
+    },
+  });
+}
+
 export async function pushActiveUserStatus(email: string, name?: string): Promise<void> {
   const api = getSyncApi();
   if (!api?.pushUpdate) {
@@ -95,13 +110,7 @@ export async function pushActiveUserStatus(email: string, name?: string): Promis
   }
   const { ProtobufUtils } = await import('./protobufUtils');
   const encoded = ProtobufUtils.encodeUserStatusPayloadBase64(email, name);
-  await api.pushUpdate({
-    topicName: 'uss-userStatus',
-    appliedUpdate: {
-      key: 'userStatusSentinelKey',
-      newRow: { value: encoded, eTag: 0 },
-    },
-  });
+  await pushActiveUserStatusRaw(encoded);
 }
 
 export async function pushActiveAuthStateSignedIn(isGcpTos: boolean): Promise<void> {

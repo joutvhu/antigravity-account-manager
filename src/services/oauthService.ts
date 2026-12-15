@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import * as vscode from 'vscode';
 import type { OAuthTokenInfo } from '../shared/types';
+import { extractInstalledOAuthConfig } from './ideConfigService';
 
 // Desktop OAuth client credentials matching Antigravity IDE's cloudCode/common/oauthClient.js
 const OAUTH_CLIENTS = {
@@ -53,20 +54,42 @@ export class OAuthPermanentError extends Error {
   }
 }
 
-function getClientCreds(isGcpTos: boolean) {
-  return isGcpTos ? OAUTH_CLIENTS.gcp : OAUTH_CLIENTS.standard;
+function getClientCreds(isGcpTos: boolean): {
+  clientId: string;
+  clientSecret: string;
+  scopes: string[];
+} {
+  if (!isGcpTos) {
+    const installed = extractInstalledOAuthConfig(vscode.env.appRoot);
+    if (installed) {
+      return {
+        clientId: installed.clientId,
+        clientSecret: installed.clientSecret,
+        scopes: installed.scopes,
+      };
+    }
+    return { ...OAUTH_CLIENTS.standard, scopes: SCOPES };
+  }
+  return { ...OAUTH_CLIENTS.gcp, scopes: SCOPES };
 }
 
-function renderCallbackHtml(title: string, message: string, success: boolean): string {
+function renderCallbackHtml(
+  title: string,
+  message: string,
+  success: boolean,
+  windowTitle = 'Antigravity Account Manager',
+  autoClose = false,
+): { html: string; nonce: string } {
   const color = success ? '#22c55e' : '#ef4444';
   const symbol = success ? '✓' : '✕';
-  return `<!DOCTYPE html>
+  const nonce = crypto.randomBytes(16).toString('base64');
+  const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Antigravity Account Manager</title>
-  <style>
+  <title>${windowTitle}</title>
+  <style nonce="${nonce}">
     body {
       margin: 0; min-height: 100vh; display: grid; place-items: center;
       background: #0d1117; color: #e6edf3;
@@ -91,15 +114,33 @@ function renderCallbackHtml(title: string, message: string, success: boolean): s
     <h1>${title}</h1>
     <p>${message}</p>
   </div>
+  ${
+    autoClose
+      ? `<script nonce="${nonce}">setTimeout(() => window.close(), 150);</script>`
+      : ''
+  }
 </body>
 </html>`;
+  return { html, nonce };
+}
+
+export interface GoogleOAuthOptions {
+  loginHint?: string;
+  selectAccount?: boolean;
+  timeoutMs?: number;
+  closeWindow?: boolean;
+  openUrl?: (url: string) => Promise<boolean> | boolean;
+  onCloseWindow?: (windowTitle: string) => Promise<unknown> | unknown;
 }
 
 export async function loginWithGoogleOAuth(
   isGcpTos = false,
   cancellationToken?: vscode.CancellationToken,
+  options: GoogleOAuthOptions = {},
 ): Promise<{ tokenInfo: OAuthTokenInfo; profile: GoogleUserProfile }> {
   const state = crypto.randomBytes(24).toString('hex');
+  const codeVerifier = crypto.randomBytes(48).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
   const creds = getClientCreds(isGcpTos);
 
   const server = http.createServer();
@@ -117,6 +158,8 @@ export async function loginWithGoogleOAuth(
   });
 
   const redirectUri = `http://localhost:${port}/oauth-callback`;
+  const timeoutMs =
+    options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : OAUTH_TIMEOUT_MS;
 
   const codePromise = new Promise<string>((resolve, reject) => {
     let settled = false;
@@ -130,6 +173,7 @@ export async function loginWithGoogleOAuth(
       clearTimeout(timer);
       cancelSub?.dispose();
       try {
+        server.closeAllConnections?.();
         server.close();
       } catch {
         // Ignore close errors
@@ -139,7 +183,7 @@ export async function loginWithGoogleOAuth(
 
     const timer = setTimeout(() => {
       finish(() => reject(new Error('Timed out waiting for Google sign-in.')));
-    }, OAUTH_TIMEOUT_MS);
+    }, timeoutMs);
 
     if (cancellationToken) {
       if (cancellationToken.isCancellationRequested) {
@@ -150,6 +194,34 @@ export async function loginWithGoogleOAuth(
         finish(() => reject(new Error('Sign-in cancelled.')));
       });
     }
+
+    const sendPage = (
+      res: http.ServerResponse,
+      status: number,
+      title: string,
+      message: string,
+      success: boolean,
+    ) => {
+      const windowTitle = options.closeWindow
+        ? `Antigravity OAuth ${crypto.randomBytes(8).toString('hex')}`
+        : 'Antigravity Account Manager';
+      const page = renderCallbackHtml(
+        title,
+        message,
+        success,
+        windowTitle,
+        Boolean(options.closeWindow),
+      );
+      res.writeHead(status, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${page.nonce}'; style-src 'nonce-${page.nonce}'`,
+      });
+      res.end(page.html);
+      if (options.closeWindow && options.onCloseWindow) {
+        void Promise.resolve(options.onCloseWindow(windowTitle)).catch(() => undefined);
+      }
+    };
 
     server.on('request', (req, res) => {
       const parsed = new URL(req.url ?? '/', redirectUri);
@@ -164,26 +236,25 @@ export async function loginWithGoogleOAuth(
       const code = parsed.searchParams.get('code');
 
       if (error) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(renderCallbackHtml('Sign-In Failed', `Google returned error: ${error}`, false));
+        sendPage(res, 400, 'Sign-In Failed', `Google returned error: ${error}`, false);
         finish(() => reject(new Error(`Google OAuth error: ${error}`)));
         return;
       }
 
       if (!returnedState || returnedState !== state || !code) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(renderCallbackHtml('Invalid Callback', 'Missing code or CSRF state mismatch.', false));
+        sendPage(res, 400, 'Invalid Callback', 'Missing code or CSRF state mismatch.', false);
         finish(() => reject(new Error('OAuth callback failed CSRF/code validation.')));
         return;
       }
 
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(
-        renderCallbackHtml(
-          'Account Connected',
-          'You can close this browser tab and return to Antigravity IDE.',
-          true,
-        ),
+      sendPage(
+        res,
+        200,
+        'Account Connected',
+        options.closeWindow
+          ? 'Sign-in received. This window will close automatically.'
+          : 'You can close this browser tab and return to Antigravity IDE.',
+        true,
       );
       finish(() => resolve(code));
     });
@@ -193,14 +264,25 @@ export async function loginWithGoogleOAuth(
   authUrl.searchParams.set('client_id', creds.clientId);
   authUrl.searchParams.set('redirect_uri', redirectUri);
   authUrl.searchParams.set('response_type', 'code');
-  authUrl.searchParams.set('scope', SCOPES.join(' '));
+  authUrl.searchParams.set('scope', creds.scopes.join(' '));
   authUrl.searchParams.set('access_type', 'offline');
-  authUrl.searchParams.set('prompt', 'consent select_account');
+  authUrl.searchParams.set(
+    'prompt',
+    options.selectAccount === false ? 'consent' : 'consent select_account',
+  );
+  authUrl.searchParams.set('code_challenge', codeChallenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
   authUrl.searchParams.set('state', state);
+  if (options.loginHint) {
+    authUrl.searchParams.set('login_hint', options.loginHint);
+  }
 
-  const opened = await vscode.env.openExternal(vscode.Uri.parse(authUrl.toString()));
+  const opened = options.openUrl
+    ? await options.openUrl(authUrl.toString())
+    : await vscode.env.openExternal(vscode.Uri.parse(authUrl.toString()));
   if (!opened) {
     try {
+      server.closeAllConnections?.();
       server.close();
     } catch {
       // Ignore
@@ -219,6 +301,7 @@ export async function loginWithGoogleOAuth(
       client_secret: creds.clientSecret,
       redirect_uri: redirectUri,
       grant_type: 'authorization_code',
+      code_verifier: codeVerifier,
     }),
   });
 
