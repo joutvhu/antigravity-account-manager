@@ -1,8 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <circle cx="9" cy="7" r="3.5" />
-  <path d="M2.5 19.5c0-3.3 2.9-5.5 6.5-5.5s6.5 2.2 6.5 5.5" />
-  <path d="M16 11h5" />
-  <path d="M18.5 8.5 21 11l-2.5 2.5" />
-  <path d="M21 16h-5" />
-  <path d="M18.5 13.5 16 16l2.5 2.5" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Orbital swap arrows -->
+  <path d="M4.2 10.2A8.2 8.2 0 0 1 19.6 9.2" />
+  <path d="M17.4 8.2L20 9.6L20.5 6.8" />
+  <path d="M19.8 13.8A8.2 8.2 0 0 1 4.4 14.8" />
+  <path d="M6.6 15.8L4 14.4L3.5 17.2" />
+  <!-- Antigravity A-chevron -->
+  <path d="M12 6.8L16.2 15.6L13.6 14.4" />
+  <path d="M12 6.8L7.8 15.6L10.4 14.4" />
 </svg>

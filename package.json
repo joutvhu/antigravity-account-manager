@@ -4,6 +4,7 @@
   "description": "Manage multiple Google Antigravity accounts, monitor real-time model quotas, and switch accounts in one click.",
   "version": "0.2.0",
   "publisher": "joutvhu",
+  "icon": "resources/icon.png",
   "engines": {
     "vscode": "^1.95.0"
   },
