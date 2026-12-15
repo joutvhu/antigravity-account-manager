@@ -1,0 +1,147 @@
+{
+  "name": "antigravity-account-manager",
+  "displayName": "Antigravity Account Manager",
+  "description": "Manage multiple Google Antigravity accounts, monitor real-time model quotas, and switch accounts in one click.",
+  "version": "0.1.0",
+  "publisher": "local-dev",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other",
+    "AI"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravity-account-manager",
+          "title": "Antigravity Accounts",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravity-account-manager": [
+        {
+          "type": "webview",
+          "id": "antigravityAccountManager.sidebar",
+          "name": "Accounts & Quotas"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "antigravityAccountManager.addAccount",
+        "title": "Add Google Account",
+        "category": "Antigravity Accounts",
+        "icon": "$(add)"
+      },
+      {
+        "command": "antigravityAccountManager.captureCurrent",
+        "title": "Capture Active Account",
+        "category": "Antigravity Accounts",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "antigravityAccountManager.refreshAllQuotas",
+        "title": "Refresh All Quotas",
+        "category": "Antigravity Accounts",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "antigravityAccountManager.quickSwitch",
+        "title": "Quick Switch Account...",
+        "category": "Antigravity Accounts",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "antigravityAccountManager.openDashboard",
+        "title": "Open Account Manager Tab",
+        "category": "Antigravity Accounts",
+        "icon": "$(window)"
+      },
+      {
+        "command": "antigravityAccountManager.reloadWindow",
+        "title": "Reload IDE Window",
+        "category": "Antigravity Accounts",
+        "icon": "$(sync)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "antigravityAccountManager.addAccount",
+          "when": "view == antigravityAccountManager.sidebar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "antigravityAccountManager.refreshAllQuotas",
+          "when": "view == antigravityAccountManager.sidebar",
+          "group": "navigation@2"
+        },
+        {
+          "command": "antigravityAccountManager.openDashboard",
+          "when": "view == antigravityAccountManager.sidebar",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Antigravity Account Manager",
+      "properties": {
+        "antigravityAccountManager.autoRefreshMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Interval in minutes to automatically refresh quotas for all saved accounts (0 to disable)."
+        },
+        "antigravityAccountManager.switchMode": {
+          "type": "string",
+          "enum": ["reloadWindow", "restartIde"],
+          "enumDescriptions": [
+            "Reload only the active IDE window (~1.5s) to respawn the language server without closing the IDE or terminals.",
+            "Quit and relaunch the entire Antigravity IDE application (guaranteed full reset across all windows)."
+          ],
+          "default": "reloadWindow",
+          "description": "How account switching updates the running Antigravity IDE."
+        },
+        "antigravityAccountManager.confirmBeforeRestart": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show a confirmation dialog when switchMode is set to restartIde."
+        },
+        "antigravityAccountManager.autoCaptureActiveAccount": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically capture and save the active Antigravity IDE account whenever you sign in."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "npm run build && vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/sql.js": "^1.16.1",
+    "@types/vscode": "^1.95.0",
+    "esbuild": "^0.25.0",
+    "lucide-react": "^0.475.0",
+    "sql.js": "^1.17.0",
+    "typescript": "^5.7.3"
+  }
+}

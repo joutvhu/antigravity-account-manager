@@ -1,0 +1,539 @@
+import * as vscode from 'vscode';
+import type {
+  AccountQuotaSnapshot,
+  DashboardStatePayload,
+  ManagedAccountPublic,
+} from '../shared/types';
+import {
+  getActiveAuthState,
+  getActiveOAuthTokenInfo,
+  getActiveUserStatusBase64,
+  isUnifiedStateSyncAvailable,
+  pushActiveAuthStateSignedIn,
+  pushActiveUserStatus,
+  setActiveOAuthTokenInfo,
+  subscribeLsMachineInfoChanges,
+  subscribeOAuthChanges,
+} from './antigravityApi';
+import { AccountStore, normalizeEmail } from './accountStore';
+import {
+  fetchAccountQuota,
+  fetchActiveLocalQuotaBuckets,
+  fetchActiveLsUserStatus,
+} from './cloudCodeQuotaService';
+import {
+  getIdeProductInfo,
+  performIdeAccountSwitchAndRelaunch,
+} from './ideSwitchService';
+import {
+  ensureFreshToken,
+  fetchUserProfile,
+  loginWithGoogleOAuth,
+  OAuthPermanentError,
+} from './oauthService';
+import {
+  readOsAntigravityCredential,
+  writeOsAntigravityCredential,
+} from './osCredentialService';
+import { ProtobufUtils } from './protobufUtils';
+
+const REFRESH_BATCH_SIZE = 4;
+export class AccountManager implements vscode.Disposable {
+  private readonly onDidChangeEmitter = new vscode.EventEmitter<DashboardStatePayload>();
+  public readonly onDidChange = this.onDidChangeEmitter.event;
+
+  private activeEmail: string | null = null;
+  private isRefreshingAll = false;
+  private switchingEmail: string | null = null;
+  private lastError: string | null = null;
+  private lastNotice: { text: string; showReloadAction?: boolean } | null = null;
+  private suppressCaptureUntil = 0;
+
+  private oauthSub: vscode.Disposable | undefined;
+  private lsSub: vscode.Disposable | undefined;
+  private autoRefreshTimer: NodeJS.Timeout | undefined;
+  private startupRetryTimer: NodeJS.Timeout | undefined;
+  private configSub: vscode.Disposable | undefined;
+
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly store: AccountStore,
+  ) {}
+
+  public async initialize(): Promise<void> {
+    this.oauthSub = await subscribeOAuthChanges(() => {
+      void this.handleIdeOAuthChanged();
+    });
+
+    this.lsSub = await subscribeLsMachineInfoChanges(() => {
+      void this.syncActiveAccountFromIde(true);
+    });
+
+    this.configSub = vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('antigravityAccountManager.autoRefreshMinutes')) {
+        this.restartAutoRefreshTimer();
+      }
+    });
+
+    this.restartAutoRefreshTimer();
+
+    await this.syncActiveAccountFromIde(true);
+    void this.refreshAllQuotas();
+
+    this.startupRetryTimer = setTimeout(() => {
+      void this.syncActiveAccountFromIde(true);
+    }, 4000);
+  }
+
+  public dispose(): void {
+    if (this.autoRefreshTimer) {
+      clearInterval(this.autoRefreshTimer);
+      this.autoRefreshTimer = undefined;
+    }
+    if (this.startupRetryTimer) {
+      clearTimeout(this.startupRetryTimer);
+      this.startupRetryTimer = undefined;
+    }
+    this.oauthSub?.dispose();
+    this.lsSub?.dispose();
+    this.configSub?.dispose();
+    this.onDidChangeEmitter.dispose();
+  }
+
+  public getStatePayload(): DashboardStatePayload {
+    return {
+      accounts: this.store.listAccounts(),
+      activeEmail: this.activeEmail,
+      ideSupported: isUnifiedStateSyncAvailable(),
+      isRefreshingAll: this.isRefreshingAll,
+      switchingEmail: this.switchingEmail,
+      lastError: this.lastError,
+      lastNotice: this.lastNotice,
+    };
+  }
+
+  private emitState(): void {
+    this.onDidChangeEmitter.fire(this.getStatePayload());
+  }
+
+  public dismissNotice(): void {
+    this.lastNotice = null;
+    this.lastError = null;
+    this.emitState();
+  }
+
+  private restartAutoRefreshTimer(): void {
+    if (this.autoRefreshTimer) {
+      clearInterval(this.autoRefreshTimer);
+      this.autoRefreshTimer = undefined;
+    }
+    const minutes = vscode.workspace
+      .getConfiguration('antigravityAccountManager')
+      .get<number>('autoRefreshMinutes', 5);
+
+    if (minutes > 0) {
+      const intervalMs = Math.max(1, minutes) * 60 * 1000;
+      this.autoRefreshTimer = setInterval(() => {
+        void this.refreshAllQuotas();
+      }, intervalMs);
+    }
+  }
+
+  private async handleIdeOAuthChanged(): Promise<void> {
+    if (Date.now() < this.suppressCaptureUntil) {
+      return;
+    }
+    const autoCapture = vscode.workspace
+      .getConfiguration('antigravityAccountManager')
+      .get<boolean>('autoCaptureActiveAccount', true);
+    await this.syncActiveAccountFromIde(autoCapture);
+  }
+
+  public async syncActiveAccountFromIde(captureIfMissing: boolean): Promise<string | null> {
+    let detectedEmail: string | null = null;
+
+    const lsStatus = await fetchActiveLsUserStatus();
+    if (lsStatus?.email) {
+      detectedEmail = normalizeEmail(lsStatus.email);
+    }
+
+    const osCred = await readOsAntigravityCredential().catch(() => null);
+    if (!detectedEmail && osCred?.email) {
+      detectedEmail = normalizeEmail(osCred.email);
+    }
+
+    if (osCred?.tokenInfo && osCred.tokenInfo.refreshToken) {
+      try {
+        const fresh = await ensureFreshToken(osCred.tokenInfo);
+        const profile = await fetchUserProfile(fresh.tokenInfo.accessToken);
+        const credEmail = normalizeEmail(profile.email);
+        if (!detectedEmail) {
+          detectedEmail = credEmail;
+        }
+        if (captureIfMissing || this.store.getAccount(credEmail)) {
+          await this.store.upsertAccount(profile, fresh.tokenInfo, credEmail === detectedEmail);
+        }
+      } catch {
+        // Keep detectedEmail from LS/OSCred
+      }
+    }
+
+    if (!detectedEmail) {
+      const userStatusB64 = await getActiveUserStatusBase64();
+      const fromStatus = ProtobufUtils.extractEmailFromUserStatusBase64(userStatusB64);
+      if (fromStatus) {
+        detectedEmail = normalizeEmail(fromStatus);
+      }
+    }
+
+    const tokenInfo = await getActiveOAuthTokenInfo();
+    if (tokenInfo && tokenInfo.refreshToken) {
+      try {
+        const fresh = await ensureFreshToken(tokenInfo);
+        const profile = await fetchUserProfile(fresh.tokenInfo.accessToken);
+        const oauthEmail = normalizeEmail(profile.email);
+        if (!detectedEmail) {
+          detectedEmail = oauthEmail;
+        }
+        if (captureIfMissing || this.store.getAccount(oauthEmail)) {
+          await this.store.upsertAccount(profile, fresh.tokenInfo, oauthEmail === detectedEmail);
+        }
+      } catch {
+        // Keep detectedEmail
+      }
+    }
+
+    const authState = await getActiveAuthState();
+    if (authState === 'loginError' && !this.lastNotice && !this.lastError) {
+      this.lastNotice = {
+        text: detectedEmail
+          ? `IDE auth reported a login error for ${detectedEmail}. Select another account and click Switch to recover.`
+          : 'Active IDE session has a login error. Select an account below and click Switch.',
+      };
+    }
+
+    this.activeEmail = detectedEmail;
+    this.emitState();
+    return this.activeEmail;
+  }
+
+  public async captureCurrentAccount(): Promise<ManagedAccountPublic | null> {
+    this.lastError = null;
+
+    const osCred = await readOsAntigravityCredential().catch(() => null);
+    const ussToken = await getActiveOAuthTokenInfo();
+    const tokenInfo = osCred?.tokenInfo?.refreshToken ? osCred.tokenInfo : ussToken;
+
+    if (!tokenInfo || (!tokenInfo.accessToken && !tokenInfo.refreshToken)) {
+      this.lastError = 'No active Antigravity IDE OAuth token found. Use "Add Account" instead.';
+      this.emitState();
+      return null;
+    }
+
+    try {
+      const fresh = await ensureFreshToken(tokenInfo);
+      const profile = await fetchUserProfile(fresh.tokenInfo.accessToken);
+      const saved = await this.store.upsertAccount(profile, fresh.tokenInfo, true);
+      this.activeEmail = saved.email;
+      this.lastNotice = { text: `Captured account ${saved.email}.` };
+      this.emitState();
+      await this.refreshAccountQuota(saved.email);
+      return this.store.getAccount(saved.email) ?? saved;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emitState();
+      return null;
+    }
+  }
+
+  public async addAccountViaOAuth(): Promise<ManagedAccountPublic | null> {
+    this.lastError = null;
+    this.emitState();
+
+    try {
+      const result = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'Antigravity Account Manager: Waiting for Google Sign-In...',
+          cancellable: true,
+        },
+        async (_progress, token) => loginWithGoogleOAuth(false, token),
+      );
+
+      const saved = await this.store.upsertAccount(result.profile, result.tokenInfo, false);
+      this.lastNotice = { text: `Added ${saved.email}.` };
+      this.emitState();
+      await this.refreshAccountQuota(saved.email);
+      return this.store.getAccount(saved.email) ?? saved;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.toLowerCase().includes('cancel')) {
+        this.lastError = msg;
+      }
+      this.emitState();
+      return null;
+    }
+  }
+
+  public async refreshAccountQuota(email: string): Promise<AccountQuotaSnapshot | null> {
+    const key = normalizeEmail(email);
+    const token = await this.store.getToken(key);
+    if (!token) {
+      const errSnapshot: AccountQuotaSnapshot = {
+        buckets: [],
+        fetchedAt: Date.now(),
+        error: 'Missing stored credentials. Please add this account again.',
+        reauthRequired: true,
+      };
+      await this.store.updateQuota(key, errSnapshot);
+      this.emitState();
+      return errSnapshot;
+    }
+
+    try {
+      const { tokenInfo: freshToken, refreshed } = await ensureFreshToken(token);
+      if (refreshed) {
+        await this.store.saveToken(key, freshToken);
+      }
+
+      const snapshot = await fetchAccountQuota(freshToken);
+      if (key === this.activeEmail && snapshot.buckets.length === 0) {
+        const localBuckets = await fetchActiveLocalQuotaBuckets();
+        if (localBuckets && localBuckets.length > 0) {
+          snapshot.buckets = localBuckets;
+        }
+      }
+      await this.store.updateQuota(key, snapshot);
+      this.emitState();
+      return snapshot;
+    } catch (err) {
+      const existing = this.store.getAccount(key)?.quota;
+      const snapshot: AccountQuotaSnapshot = {
+        tierName: existing?.tierName,
+        tierId: existing?.tierId,
+        availableCredits: existing?.availableCredits,
+        projectId: existing?.projectId,
+        buckets: existing?.buckets ?? [],
+        fetchedAt: Date.now(),
+        error: err instanceof Error ? err.message : String(err),
+        reauthRequired: err instanceof OAuthPermanentError,
+      };
+      await this.store.updateQuota(key, snapshot);
+      this.emitState();
+      return snapshot;
+    }
+  }
+
+  public async refreshAllQuotas(): Promise<void> {
+    if (this.isRefreshingAll) {
+      return;
+    }
+    this.isRefreshingAll = true;
+    this.lastError = null;
+    this.emitState();
+
+    try {
+      await this.syncActiveAccountFromIde(false);
+      const accounts = this.store.listAccounts();
+      for (let i = 0; i < accounts.length; i += REFRESH_BATCH_SIZE) {
+        const batch = accounts.slice(i, i + REFRESH_BATCH_SIZE);
+        await Promise.all(batch.map((acc) => this.refreshAccountQuota(acc.email)));
+      }
+    } finally {
+      this.isRefreshingAll = false;
+      this.emitState();
+    }
+  }
+
+  public async switchAccount(email: string, forceRestartIde = false): Promise<boolean> {
+    const key = normalizeEmail(email);
+    if (this.switchingEmail) {
+      return false;
+    }
+
+    this.switchingEmail = key;
+    this.lastError = null;
+    this.lastNotice = null;
+    this.emitState();
+
+    try {
+      // Safeguard: preserve currently active account credentials before swapping
+      if (this.activeEmail && this.activeEmail !== key) {
+        const osCred = await readOsAntigravityCredential().catch(() => null);
+        const currentToken = osCred?.tokenInfo?.refreshToken
+          ? osCred.tokenInfo
+          : await getActiveOAuthTokenInfo();
+        if (currentToken?.refreshToken) {
+          try {
+            const freshCurrent = await ensureFreshToken(currentToken);
+            const profile = await fetchUserProfile(freshCurrent.tokenInfo.accessToken);
+            if (normalizeEmail(profile.email) === this.activeEmail) {
+              await this.store.saveToken(this.activeEmail, freshCurrent.tokenInfo);
+            }
+          } catch {
+            // Do not overwrite good stored token with broken/revoked active token
+          }
+        }
+      }
+
+      const targetAccount = this.store.getAccount(key);
+      const storedToken = await this.store.getToken(key);
+      if (!storedToken) {
+        throw new Error(`No saved credentials for ${key}. Please re-add this account.`);
+      }
+
+      const { tokenInfo: freshToken } = await ensureFreshToken(storedToken);
+      await this.store.saveToken(key, freshToken);
+      await this.store.markUsed(key);
+
+      const switchMode = vscode.workspace
+        .getConfiguration('antigravityAccountManager')
+        .get<'reloadWindow' | 'restartIde'>('switchMode', 'reloadWindow');
+      const authState = await getActiveAuthState();
+      const product = getIdeProductInfo();
+
+      const useFullRestart =
+        product.isIde &&
+        (forceRestartIde || switchMode === 'restartIde' || authState === 'loginError');
+
+      if (useFullRestart) {
+        const confirmBeforeRestart = vscode.workspace
+          .getConfiguration('antigravityAccountManager')
+          .get<boolean>('confirmBeforeRestart', false);
+
+        if (confirmBeforeRestart) {
+          const choice = await vscode.window.showInformationMessage(
+            `Switch Antigravity IDE to ${key}? The IDE will save files and restart briefly (~3s).`,
+            { modal: true },
+            'Switch & Restart',
+          );
+          if (choice !== 'Switch & Restart') {
+            return false;
+          }
+        }
+
+        this.suppressCaptureUntil = Date.now() + 10_000;
+        await setActiveOAuthTokenInfo(freshToken).catch(() => false);
+        await pushActiveAuthStateSignedIn(Boolean(freshToken.isGcpTos)).catch(() => undefined);
+        await pushActiveUserStatus(key, targetAccount?.name).catch(() => undefined);
+
+        await performIdeAccountSwitchAndRelaunch(this.context, {
+          email: key,
+          name: targetAccount?.name,
+          picture: targetAccount?.picture,
+          tokenInfo: freshToken,
+        });
+        return true;
+      }
+
+      // Fast window-reload switch (does NOT close IDE process or other windows/terminals):
+      // 1. Update OS Credential Manager (`gemini:antigravity`) for `agy.exe --hub`
+      const osCredOk = await writeOsAntigravityCredential(key, freshToken);
+      if (!osCredOk) {
+        throw new Error('Failed to update OS credential store (gemini:antigravity).');
+      }
+
+      // 2. Sync runtime UnifiedStateSync in electron-main so IDE RAM & shutdown persistence match
+      this.suppressCaptureUntil = Date.now() + 10_000;
+      await setActiveOAuthTokenInfo(freshToken).catch(() => false);
+      await pushActiveAuthStateSignedIn(Boolean(freshToken.isGcpTos)).catch(() => undefined);
+      await pushActiveUserStatus(key, targetAccount?.name).catch(() => undefined);
+
+      try {
+        const commands = await vscode.commands.getCommands(true);
+        if (commands.includes('antigravity.handleAuthRefresh')) {
+          await vscode.commands.executeCommand('antigravity.handleAuthRefresh');
+        }
+      } catch {
+        // Non-fatal
+      }
+
+      // 3. Reload current window (~1.5s) to restart `agy.exe --hub` with new `gemini:antigravity`
+      this.switchingEmail = null;
+      this.emitState();
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = msg;
+      if (err instanceof OAuthPermanentError) {
+        const existing = this.store.getAccount(key)?.quota;
+        await this.store.updateQuota(key, {
+          buckets: existing?.buckets ?? [],
+          tierName: existing?.tierName,
+          fetchedAt: Date.now(),
+          error: msg,
+          reauthRequired: true,
+        });
+      }
+      this.emitState();
+      return false;
+    } finally {
+      this.switchingEmail = null;
+      this.emitState();
+    }
+  }
+
+  public async removeAccount(email: string): Promise<void> {
+    const key = normalizeEmail(email);
+    await this.store.removeAccount(key);
+    this.emitState();
+  }
+
+  public async renameLabel(email: string, label: string): Promise<void> {
+    await this.store.updateLabel(email, label);
+    this.emitState();
+  }
+
+  public async showQuickSwitchPicker(): Promise<void> {
+    const accounts = this.store.listAccounts();
+    if (accounts.length === 0) {
+      const action = await vscode.window.showInformationMessage(
+        'No Antigravity accounts saved yet.',
+        'Add Account',
+        'Capture Active Account',
+      );
+      if (action === 'Add Account') {
+        await this.addAccountViaOAuth();
+      } else if (action === 'Capture Active Account') {
+        await this.captureCurrentAccount();
+      }
+      return;
+    }
+
+    const items = accounts.map((acc) => {
+      const isActive = acc.email === this.activeEmail;
+      const pct = getPrimaryQuotaPercent(acc);
+      const quotaText = pct !== null ? `${pct}% min quota` : 'Quota unknown';
+      return {
+        label: `${isActive ? '$(check) ' : ''}${acc.label ? `${acc.label} (${acc.email})` : acc.email}`,
+        description: `${acc.quota?.tierName ? `${acc.quota.tierName} • ` : ''}${quotaText}`,
+        detail: isActive ? 'Currently active in Antigravity IDE' : 'Click to switch to this account',
+        email: acc.email,
+      };
+    });
+
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Select an Antigravity account to switch to',
+      matchOnDescription: true,
+    });
+
+    if (picked) {
+      await this.switchAccount(picked.email);
+    }
+  }
+}
+
+export function getPrimaryQuotaPercent(account: ManagedAccountPublic): number | null {
+  const buckets = account.quota?.buckets;
+  if (!buckets || buckets.length === 0) {
+    return null;
+  }
+  let min = 100;
+  for (const b of buckets) {
+    if (b.remainingPercent < min) {
+      min = b.remainingPercent;
+    }
+  }
+  return min;
+}
