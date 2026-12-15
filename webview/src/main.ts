@@ -10,7 +10,7 @@ import {
   renderSummary,
   type SortMode,
 } from './render';
-import { getAvgQuotaPercent, getMinQuotaPercent } from './utils';
+import { compareAccountsByQuota, getMinQuotaPercent } from './utils';
 import { getVsCodeApi, postMessage } from './vscode';
 import './styles.css';
 
@@ -278,11 +278,7 @@ class AccountManagerApp {
     if (others.length === 0) {
       return null;
     }
-    return [...others].sort((a, b) => {
-      const aScore = (getMinQuotaPercent(a) ?? -1) * 100 + (getAvgQuotaPercent(a) ?? -1);
-      const bScore = (getMinQuotaPercent(b) ?? -1) * 100 + (getAvgQuotaPercent(b) ?? -1);
-      return bScore - aScore;
-    })[0];
+    return [...others].sort(compareAccountsByQuota)[0];
   }
 
   private isActiveLow(): boolean {
@@ -317,10 +313,7 @@ class AccountManagerApp {
       const aLocked = a.health && !a.health.healthy ? 1 : 0;
       const bLocked = b.health && !b.health.healthy ? 1 : 0;
       if (aLocked !== bLocked) return aLocked - bLocked;
-      const aMin = getMinQuotaPercent(a) ?? -1;
-      const bMin = getMinQuotaPercent(b) ?? -1;
-      if (bMin !== aMin) return bMin - aMin;
-      return (getAvgQuotaPercent(b) ?? -1) - (getAvgQuotaPercent(a) ?? -1);
+      return compareAccountsByQuota(a, b);
     });
 
     return list;

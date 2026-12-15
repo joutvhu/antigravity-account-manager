@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { DashboardStatePayload, ManagedAccountPublic } from '../shared/types';
-import { getGeminiPrimaryQuota } from '../services/accountManager';
+import { getQuotaSummary } from '../shared/quotaUtils';
 
 export class StatusBarManager implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
@@ -34,8 +34,8 @@ export class StatusBarManager implements vscode.Disposable {
     }
 
     const displayName = active.label || shortEmail(active.email);
-    const primary = getGeminiPrimaryQuota(active);
-    const pct = primary?.percent ?? null;
+    const summary = getQuotaSummary(active);
+    const pct = summary.minPercent;
     const isLocked = active.health !== undefined && !active.health.healthy;
 
     if (isLocked) {
@@ -60,7 +60,7 @@ export class StatusBarManager implements vscode.Disposable {
       }
     }
 
-    this.item.tooltip = buildTooltip(active, state.accounts.length, primary?.shortLabel);
+    this.item.tooltip = buildTooltip(active, state.accounts.length, summary.headline);
   }
 
   public dispose(): void {
@@ -76,7 +76,7 @@ function shortEmail(email: string): string {
 function buildTooltip(
   account: ManagedAccountPublic,
   totalCount: number,
-  primaryLabel?: string,
+  summaryHeadline?: string,
 ): vscode.MarkdownString {
   const md = new vscode.MarkdownString();
   md.appendMarkdown(`**Antigravity Account:** \`${account.email}\`\n\n`);
@@ -86,8 +86,8 @@ function buildTooltip(
   if (account.health && !account.health.healthy) {
     md.appendMarkdown(`**Health:** ${account.health.message}\n\n`);
   }
-  if (primaryLabel) {
-    md.appendMarkdown(`Status bar: **${primaryLabel}**\n\n`);
+  if (summaryHeadline) {
+    md.appendMarkdown(`Quota: **${summaryHeadline}**\n\n`);
   }
   const buckets = account.quota?.buckets ?? [];
   if (buckets.length > 0) {

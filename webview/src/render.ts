@@ -396,17 +396,19 @@ function renderAccountCard(
         </div>`
       : `<div class="empty-quota">
           ${
-            isRefreshing
-              ? 'Fetching quota...'
-              : account.quota?.error
-                ? 'Quota unavailable'
-                : 'Waiting to fetch quota...'
+            account.quota?.error
+              ? 'Quota unavailable'
+              : account.quota?.fetchedAt
+                ? 'No active quota buckets'
+                : 'No quota data yet'
           }
         </div>`;
 
-  const updatedText = isRefreshing
-    ? 'Refreshing...'
-    : formatRelativeTime(account.quota?.fetchedAt, nowMs);
+  const updatedText = account.quota?.fetchedAt
+    ? formatRelativeTime(account.quota.fetchedAt, nowMs)
+    : isRefreshing
+      ? 'Syncing...'
+      : 'Never';
   const footerMeta =
     minPct !== null && buckets.length > 1
       ? `Min ${minPct}% · ${updatedText}`

@@ -16,15 +16,22 @@ export function normalizeEmail(email: string): string {
 interface StoredState {
   version: 1;
   accounts: Record<string, ManagedAccountPublic>;
+  activeEmail?: string | null;
 }
 
 export class AccountStore {
+  private cachedState: StoredState | null = null;
+
   constructor(private readonly context: vscode.ExtensionContext) {}
 
   private readState(): StoredState {
+    if (this.cachedState) {
+      return this.cachedState;
+    }
     const raw = this.context.globalState.get<StoredState>(ACCOUNTS_KEY);
     if (!raw || raw.version !== 1 || !raw.accounts) {
-      return { version: 1, accounts: {} };
+      this.cachedState = { version: 1, accounts: {} };
+      return this.cachedState;
     }
     const accounts: Record<string, ManagedAccountPublic> = {};
     for (const [k, acc] of Object.entries(raw.accounts)) {
@@ -32,11 +39,31 @@ export class AccountStore {
         acc.quota && Array.isArray(acc.quota.buckets) ? acc.quota : undefined;
       accounts[k] = { ...acc, quota };
     }
-    return { version: 1, accounts };
+    this.cachedState = {
+      version: 1,
+      accounts,
+      activeEmail: raw.activeEmail ?? null,
+    };
+    return this.cachedState;
   }
 
   private async writeState(state: StoredState): Promise<void> {
+    this.cachedState = state;
     await this.context.globalState.update(ACCOUNTS_KEY, state);
+  }
+
+  public getActiveEmail(): string | null {
+    return this.readState().activeEmail ?? null;
+  }
+
+  public async setActiveEmail(email: string | null): Promise<void> {
+    const normalized = email ? normalizeEmail(email) : null;
+    const state = this.readState();
+    if ((state.activeEmail ?? null) === normalized) {
+      return;
+    }
+    state.activeEmail = normalized;
+    await this.writeState(state);
   }
 
   public listAccounts(): ManagedAccountPublic[] {

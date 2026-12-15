@@ -89,6 +89,7 @@ export class AccountManagerWebviewProvider
     switch (msg.type) {
       case 'ready':
         this.postToAll({ type: 'state', payload: this.manager.getStatePayload() });
+        void this.manager.refreshAllQuotas({ force: false, silent: true });
         break;
       case 'addAccount':
         await this.manager.addAccountViaOAuth();

@@ -43,6 +43,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ),
   );
 
+  statusBar.update(manager.getStatePayload());
   await manager.initialize();
   statusBar.update(manager.getStatePayload());
 }

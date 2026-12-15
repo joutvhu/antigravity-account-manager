@@ -1,27 +1,10 @@
 import type { ManagedAccountPublic } from '../../src/shared/types';
-
-export function getMinQuotaPercent(account: ManagedAccountPublic): number | null {
-  const buckets = account.quota?.buckets;
-  if (!buckets || buckets.length === 0) {
-    return null;
-  }
-  let min = 100;
-  for (const b of buckets) {
-    if (b.remainingPercent < min) {
-      min = b.remainingPercent;
-    }
-  }
-  return min;
-}
-
-export function getAvgQuotaPercent(account: ManagedAccountPublic): number | null {
-  const buckets = account.quota?.buckets;
-  if (!buckets || buckets.length === 0) {
-    return null;
-  }
-  const sum = buckets.reduce((acc, b) => acc + b.remainingPercent, 0);
-  return Math.round(sum / buckets.length);
-}
+export {
+  compareAccountsByQuota,
+  getAvgQuotaPercent,
+  getMinQuotaPercent,
+  getQuotaSummary,
+} from '../../src/shared/quotaUtils';
 
 export function formatResetCountdown(isoTime: string | undefined, nowMs: number): string | null {
   if (!isoTime) {

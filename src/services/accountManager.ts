@@ -5,6 +5,21 @@ import type {
   DashboardStatePayload,
   ManagedAccountPublic,
 } from '../shared/types';
+import {
+  compareAccountsByQuota,
+  getGeminiPrimaryQuota,
+  getPrimaryQuotaPercent,
+  getQuotaSummary,
+  isQuotaCacheValid,
+  type PrimaryQuotaInfo,
+} from '../shared/quotaUtils';
+
+export {
+  getGeminiPrimaryQuota,
+  getPrimaryQuotaPercent,
+  isQuotaCacheValid,
+  type PrimaryQuotaInfo,
+};
 import { probeAccountHealth } from './accountHealthService';
 import {
   getActiveAuthState,
@@ -65,9 +80,13 @@ export class AccountManager implements vscode.Disposable {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly store: AccountStore,
-  ) {}
+  ) {
+    this.activeEmail = this.store.getActiveEmail();
+  }
 
   public async initialize(): Promise<void> {
+    this.emitState();
+
     this.oauthSub = await subscribeOAuthChanges(() => {
       void this.handleIdeOAuthChanged();
     });
@@ -85,7 +104,7 @@ export class AccountManager implements vscode.Disposable {
     this.restartAutoRefreshTimer();
 
     await this.syncActiveAccountFromIde(true);
-    void this.refreshAllQuotas({ force: false });
+    void this.refreshAllQuotas({ force: false, silent: true });
 
     this.startupRetryTimer = setTimeout(() => {
       void this.syncActiveAccountFromIde(true);
@@ -144,7 +163,7 @@ export class AccountManager implements vscode.Disposable {
     if (minutes > 0) {
       const intervalMs = Math.max(1, minutes) * 60 * 1000;
       this.autoRefreshTimer = setInterval(() => {
-        void this.refreshAllQuotas({ force: false });
+        void this.refreshAllQuotas({ force: false, silent: true });
       }, intervalMs);
     }
   }
@@ -223,6 +242,7 @@ export class AccountManager implements vscode.Disposable {
     }
 
     this.activeEmail = detectedEmail;
+    await this.store.setActiveEmail(this.activeEmail);
     this.emitState();
     return this.activeEmail;
   }
@@ -245,6 +265,7 @@ export class AccountManager implements vscode.Disposable {
       const profile = await fetchUserProfile(fresh.tokenInfo.accessToken);
       const saved = await this.store.upsertAccount(profile, fresh.tokenInfo, true);
       this.activeEmail = saved.email;
+      await this.store.setActiveEmail(this.activeEmail);
       this.lastNotice = { text: `Captured account ${saved.email}.` };
       this.emitState();
       await this.refreshAccountQuota(saved.email, { force: true });
@@ -300,7 +321,7 @@ export class AccountManager implements vscode.Disposable {
 
   public async refreshAccountQuota(
     email: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean; silent?: boolean },
   ): Promise<AccountQuotaSnapshot | null> {
     const key = normalizeEmail(email);
     const existing = this.store.getAccount(key)?.quota;
@@ -314,7 +335,8 @@ export class AccountManager implements vscode.Disposable {
       return existingPromise;
     }
 
-    const promise = this.performRefreshAccountQuota(key).finally(() => {
+    const silent = options?.silent === true;
+    const promise = this.performRefreshAccountQuota(key, silent).finally(() => {
       this.inFlightRefreshes.delete(key);
     });
     this.inFlightRefreshes.set(key, promise);
@@ -323,6 +345,7 @@ export class AccountManager implements vscode.Disposable {
 
   private async performRefreshAccountQuota(
     key: string,
+    silent = false,
   ): Promise<AccountQuotaSnapshot | null> {
     const existing = this.store.getAccount(key)?.quota;
     const token = await this.store.getToken(key);
@@ -342,8 +365,10 @@ export class AccountManager implements vscode.Disposable {
       return errSnapshot;
     }
 
-    this.refreshingEmails.add(key);
-    this.emitState();
+    if (!silent) {
+      this.refreshingEmails.add(key);
+      this.emitState();
+    }
 
     try {
       const { tokenInfo: freshToken, refreshed } = await ensureFreshToken(token);
@@ -369,7 +394,7 @@ export class AccountManager implements vscode.Disposable {
           projectId: snapshot.projectId ?? existing.projectId,
           buckets: existing.buckets,
           fetchedAt: existing.fetchedAt,
-          error: snapshot.error ?? 'Failed to refresh quota; showing cached values.',
+          error: silent ? undefined : (snapshot.error ?? 'Failed to refresh quota; showing cached values.'),
         };
         await this.store.updateQuota(key, preserved);
         this.emitState();
@@ -380,6 +405,9 @@ export class AccountManager implements vscode.Disposable {
       this.emitState();
       return snapshot;
     } catch (err) {
+      if (existing && existing.buckets.length > 0 && silent && !(err instanceof OAuthPermanentError)) {
+        return existing;
+      }
       const snapshot: AccountQuotaSnapshot = {
         tierName: existing?.tierName,
         tierId: existing?.tierId,
@@ -394,18 +422,22 @@ export class AccountManager implements vscode.Disposable {
       this.emitState();
       return snapshot;
     } finally {
-      this.refreshingEmails.delete(key);
-      this.emitState();
+      if (this.refreshingEmails.delete(key)) {
+        this.emitState();
+      }
     }
   }
 
-  public async refreshAllQuotas(options?: { force?: boolean }): Promise<void> {
+  public async refreshAllQuotas(options?: { force?: boolean; silent?: boolean }): Promise<void> {
     if (this.isRefreshingAll) {
       return;
     }
+    const silent = options?.silent === true;
     this.isRefreshingAll = true;
-    this.lastError = null;
-    this.emitState();
+    if (!silent) {
+      this.lastError = null;
+      this.emitState();
+    }
 
     try {
       await this.syncActiveAccountFromIde(false);
@@ -414,7 +446,7 @@ export class AccountManager implements vscode.Disposable {
       for (let i = 0; i < accounts.length; i += REFRESH_BATCH_SIZE) {
         const batch = accounts.slice(i, i + REFRESH_BATCH_SIZE);
         await Promise.all(
-          batch.map((acc) => this.refreshAccountQuota(acc.email, { force })),
+          batch.map((acc) => this.refreshAccountQuota(acc.email, { force, silent })),
         );
       }
     } finally {
@@ -708,8 +740,8 @@ export class AccountManager implements vscode.Disposable {
   }
 
   public async showQuickSwitchPicker(): Promise<void> {
-    const accounts = this.store.listAccounts();
-    if (accounts.length === 0) {
+    const state = this.getStatePayload();
+    if (state.accounts.length === 0) {
       const action = await vscode.window.showInformationMessage(
         'No Antigravity accounts saved yet.',
         'Add Account',
@@ -723,10 +755,18 @@ export class AccountManager implements vscode.Disposable {
       return;
     }
 
-    const items = accounts.map((acc) => {
-      const isActive = acc.email === this.activeEmail;
-      const primary = getGeminiPrimaryQuota(acc);
-      const quotaText = primary !== null ? `${primary.percent}% (${primary.shortLabel})` : 'Quota unknown';
+    // Silently refresh stale caches in the background without blocking QuickPick
+    void this.refreshAllQuotas({ force: false, silent: true });
+
+    const sorted = [...state.accounts].sort((a, b) => {
+      if (a.email === state.activeEmail) return -1;
+      if (b.email === state.activeEmail) return 1;
+      return compareAccountsByQuota(a, b);
+    });
+
+    const items = sorted.map((acc) => {
+      const isActive = acc.email === state.activeEmail;
+      const summary = getQuotaSummary(acc);
       const healthTag =
         acc.health && !acc.health.healthy
           ? acc.health.status === 'tos_violation'
@@ -735,10 +775,11 @@ export class AccountManager implements vscode.Disposable {
               ? ' • [VERIFY REQUIRED]'
               : ' • [RESTRICTED]'
           : '';
+      const actionHint = isActive ? 'Currently active in Antigravity IDE' : 'Click to switch to this account';
       return {
         label: `${isActive ? '$(check) ' : ''}${acc.label ? `${acc.label} (${acc.email})` : acc.email}`,
-        description: `${acc.quota?.tierName ? `${acc.quota.tierName} • ` : ''}${quotaText}${healthTag}`,
-        detail: isActive ? 'Currently active in Antigravity IDE' : 'Click to switch to this account',
+        description: `${acc.quota?.tierName ? `${acc.quota.tierName} • ` : ''}${summary.headline}${healthTag}`,
+        detail: summary.breakdown ? `${summary.breakdown} • ${actionHint}` : actionHint,
         email: acc.email,
       };
     });
@@ -752,62 +793,4 @@ export class AccountManager implements vscode.Disposable {
       await this.switchAccount(picked.email);
     }
   }
-}
-
-export function isQuotaCacheValid(
-  quota: AccountQuotaSnapshot | undefined,
-  ttlMs: number,
-  nowMs: number,
-): boolean {
-  if (ttlMs <= 0 || !quota || quota.error || quota.reauthRequired || quota.buckets.length === 0) {
-    return false;
-  }
-  if (nowMs - quota.fetchedAt >= ttlMs) {
-    return false;
-  }
-  for (const b of quota.buckets) {
-    if (b.resetTime && b.remainingPercent < 100) {
-      const resetMs = Date.parse(b.resetTime);
-      if (!Number.isNaN(resetMs) && resetMs > quota.fetchedAt && resetMs <= nowMs) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-export interface PrimaryQuotaInfo {
-  percent: number;
-  label: string;
-  shortLabel: string;
-}
-
-export function getGeminiPrimaryQuota(account: ManagedAccountPublic): PrimaryQuotaInfo | null {
-  const buckets = account.quota?.buckets;
-  if (!buckets || buckets.length === 0) {
-    return null;
-  }
-  const gemini5h = buckets.find((b) => b.key === 'gemini_5h');
-  if (gemini5h) {
-    return { percent: gemini5h.remainingPercent, label: gemini5h.label, shortLabel: 'Gemini 5h' };
-  }
-  const geminiWeekly = buckets.find((b) => b.key === 'gemini_weekly');
-  if (geminiWeekly) {
-    return {
-      percent: geminiWeekly.remainingPercent,
-      label: geminiWeekly.label,
-      shortLabel: 'Gemini Weekly',
-    };
-  }
-  let min = buckets[0];
-  for (const b of buckets) {
-    if (b.remainingPercent < min.remainingPercent) {
-      min = b;
-    }
-  }
-  return { percent: min.remainingPercent, label: min.label, shortLabel: min.label };
-}
-
-export function getPrimaryQuotaPercent(account: ManagedAccountPublic): number | null {
-  return getGeminiPrimaryQuota(account)?.percent ?? null;
 }
